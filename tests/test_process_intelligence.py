@@ -504,7 +504,7 @@ class SmartProcessIntelligenceTests(unittest.TestCase):
         guidance = known_process_guidance(wallpaper)
         self.assertIsNotNone(guidance)
         self.assertEqual(guidance["recurrence_group"], "macos-wallpaper")
-        self.assertEqual(process_action_policy(wallpaper), "protected")
+        self.assertEqual(process_action_policy(wallpaper), "graceful-quit")
 
         config = {
             "process_high_cpu_threshold": 75.0,
@@ -553,7 +553,9 @@ class SmartProcessIntelligenceTests(unittest.TestCase):
             comm="Wallpaper Engine",
         )
         self.assertEqual(known_process_guidance(image_ext)["recurrence_group"], "macos-wallpaper")
+        self.assertEqual(process_action_policy(image_ext), "graceful-quit")
         self.assertEqual(known_process_guidance(agent)["recurrence_group"], "macos-wallpaper")
+        self.assertEqual(process_action_policy(agent), "protected")
         self.assertIsNone(known_process_guidance(third_party))
         self.assertIsNone(system_component_context(third_party))
 

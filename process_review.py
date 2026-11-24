@@ -104,12 +104,10 @@ KNOWN_PROCESS_PROFILES = (
             "wallpaperimageextension",
             "wallpaperlegacyextension",
             "wallpapersettingsintents",
-            "wallpaperagent",
         },
         "prefixes": (),
         "command_contains": (
             "/System/Library/ExtensionKit/Extensions/Wallpaper",
-            "/System/Library/CoreServices/WallpaperAgent.app",
         ),
         "recurrence_group": "macos-wallpaper",
         "role": "macOS Wallpaper and Aerial video rendering",
@@ -117,7 +115,24 @@ KNOWN_PROCESS_PROFILES = (
             "Leave it running during aerial playback or wallpaper transitions. "
             "If elevated CPU or read I/O persists on a static desktop, test switching "
             "temporarily to a still wallpaper and non-aerial screen saver in "
-            "System Settings -> Wallpaper before using Activity Monitor's Quit."
+            "System Settings -> Wallpaper, or use a user-initiated graceful quit "
+            "(macOS will relaunch the extension)."
+        ),
+        "action_policy": "graceful-quit",
+        "cpu_review_multiplier": 2.0,
+        "io_review_multiplier": 4.0,
+    },
+    {
+        "names": {"wallpaperagent"},
+        "prefixes": (),
+        "command_contains": (
+            "/System/Library/CoreServices/WallpaperAgent.app",
+        ),
+        "recurrence_group": "macos-wallpaper",
+        "role": "macOS Wallpaper system agent",
+        "default_action": (
+            "Leave it running. If elevated activity persists, check System Settings -> Wallpaper "
+            "and active aerial/screen saver extensions rather than terminating WallpaperAgent."
         ),
         "cpu_review_multiplier": 2.0,
         "io_review_multiplier": 4.0,
