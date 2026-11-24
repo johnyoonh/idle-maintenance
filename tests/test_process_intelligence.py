@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import process_identity as identity
 from process_review import (
+    _known_context,
     investigation_prompt,
     known_process_guidance,
     next_process_keep_delay_days,
@@ -14,6 +15,7 @@ from process_review import (
     process_keep_is_active,
     record_process_keep,
     should_suppress_process_alert,
+    system_component_context,
 )
 from process_sampling import get_candidate_processes
 from process_triage import triage_process
@@ -487,6 +489,141 @@ class SmartProcessIntelligenceTests(unittest.TestCase):
 
             # Notification count should STILL be 1 because helpers share group:browser:microsoft-edge!
             self.assertEqual(len(notifications), 1)
+
+    def test_macos_wallpaper_aerials_is_suppressed_until_extreme_or_recurrent(self):
+        comm = (
+            "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex"
+            "/Contents/MacOS/WallpaperAerialsExtension"
+        )
+        wallpaper = proc(
+            pid=748,
+            cpu=25.5,
+            command=f"{comm} -BSServiceDomains {{}}",
+            comm=comm,
+        )
+        guidance = known_process_guidance(wallpaper)
+        self.assertIsNotNone(guidance)
+        self.assertEqual(guidance["recurrence_group"], "macos-wallpaper")
+        self.assertEqual(process_action_policy(wallpaper), "protected")
+
+        config = {
+            "process_high_cpu_threshold": 75.0,
+            "process_high_io_total_mib_per_second": 30.0,
+            "process_high_io_write_mib_per_second": 15.0,
+            "process_routine_review_multiplier": 4.0,
+        }
+        wallpaper["cpu_samples"] = [25.0, 24.8, 25.5]
+        wallpaper["io_samples"] = [
+            {"total_mib_s": 49.1, "write_mib_s": 0.0},
+            {"total_mib_s": 56.7, "write_mib_s": 0.0},
+        ]
+        self.assertTrue(should_suppress_process_alert(wallpaper, config))
+
+        # Extreme CPU (>= 150%) or extreme I/O (>= 120 MiB/s) still escalates to review
+        hot_cpu = dict(wallpaper, cpu_samples=[155.0, 152.0])
+        self.assertEqual(triage_process(hot_cpu, guidance, config)["decision"], "review")
+        hot_io = dict(wallpaper, io_samples=[{"total_mib_s": 125.0, "write_mib_s": 0.0}])
+        self.assertEqual(triage_process(hot_io, guidance, config)["decision"], "review")
+        # Recurrence still escalates when recurrence threshold is met
+        self.assertEqual(
+            triage_process(wallpaper, guidance, config, recurrence=True)["decision"],
+            "review",
+        )
+
+        prompt = investigation_prompt(None, wallpaper, config)
+        self.assertIn("Known macOS context:", prompt)
+        self.assertIn("macOS Wallpaper and Aerial video rendering", prompt)
+        self.assertIn("System Settings -> Wallpaper", prompt)
+        self.assertIn("I/O profile: peak 56.7 MiB/s total, 0.0 MiB/s writes (read-heavy;", prompt)
+
+    def test_macos_wallpaper_siblings_share_group_and_third_party_does_not_match(self):
+        image_ext = proc(
+            pid=750,
+            command="/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/Contents/MacOS/WallpaperImageExtension",
+            comm="WallpaperImageExtension",
+        )
+        agent = proc(
+            pid=708,
+            command="/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent",
+            comm="WallpaperAgent",
+        )
+        third_party = proc(
+            pid=999,
+            command="/Applications/Wallpaper Engine.app/Contents/MacOS/Wallpaper Engine",
+            comm="Wallpaper Engine",
+        )
+        self.assertEqual(known_process_guidance(image_ext)["recurrence_group"], "macos-wallpaper")
+        self.assertEqual(known_process_guidance(agent)["recurrence_group"], "macos-wallpaper")
+        self.assertIsNone(known_process_guidance(third_party))
+        self.assertIsNone(system_component_context(third_party))
+
+    def test_macos_wallpaper_first_io_incident_is_suppressed_in_monitor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            notifications = []
+            config = {
+                "process_high_io_total_mib_per_second": 30.0,
+                "process_high_io_write_mib_per_second": 15.0,
+                "process_io_minimum_window_mib": 256,
+                "process_io_required_intervals": 2,
+                "system_disk_busy_mib_per_second": 50,
+                "resource_monitor_interval_seconds": 10,
+            }
+            history_path = Path(directory) / "history.jsonl"
+            monitor = ResourceMonitor(
+                config,
+                state_path=Path(directory) / "state.json",
+                history_path=history_path,
+                now_fn=lambda: 1000,
+                notify_fn=lambda title, message: notifications.append((title, message)),
+                identity_reader=lambda _pid: None,
+            )
+            comm = (
+                "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex"
+                "/Contents/MacOS/WallpaperAerialsExtension"
+            )
+            p0 = proc(pid=748, command=comm, comm=comm, cpu=25.0)
+            p1 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=500 * MIB, write=0)
+            p2 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=1000 * MIB, write=0)
+            status = {"available": True, "mib_per_second": 60, "error": ""}
+            monitor.observe({748: p0}, {748: p1}, status, seconds=10, now=1010)
+            monitor.observe({748: p1}, {748: p2}, status, seconds=10, now=1020)
+
+            incident = monitor.state["incidents"][0]
+            self.assertEqual("suppressed", incident["prompt_status"])
+            self.assertEqual("suppress", incident["triage"]["decision"])
+            self.assertEqual("macos-wallpaper", incident["known_process"]["recurrence_group"])
+            self.assertEqual([], monitor.state["pending_prompts"])
+            self.assertEqual([], notifications)
+
+    def test_unprofiled_macos_system_extension_surfaces_diagnostic_context_without_suppressing(self):
+        comm = (
+            "/System/Library/ExtensionKit/Extensions/SyntheticSystemExtension.appex"
+            "/Contents/MacOS/SyntheticSystemExtension"
+        )
+        unprofiled = proc(pid=812, cpu=30.0, command=f"{comm} -LaunchArguments xyz", comm=comm)
+        unprofiled["io_samples"] = [
+            {"total_mib_s": 40.0, "write_mib_s": 12.0},
+            {"total_mib_s": 38.0, "write_mib_s": 10.0},
+        ]
+
+        self.assertIsNone(known_process_guidance(unprofiled))
+        self.assertEqual(triage_process(unprofiled, None, {})["decision"], "review")
+
+        ctx = system_component_context(unprofiled)
+        self.assertIsNotNone(ctx)
+        self.assertEqual(ctx["origin"], "macos-system")
+        self.assertIn("SyntheticSystemExtension.appex", ctx["kind"])
+
+        context_lines = _known_context(unprofiled)
+        self.assertTrue(any("Unprofiled macOS component:" in line for line in context_lines))
+        self.assertTrue(any("KNOWN_PROCESS_PROFILES" in line for line in context_lines))
+
+        prompt = investigation_prompt(None, unprofiled, {})
+        self.assertIn("Detected macOS system component (unprofiled):", prompt)
+        self.assertIn("SyntheticSystemExtension.appex", prompt)
+        self.assertIn("Managed by macOS / System Settings", prompt)
+        self.assertIn("KNOWN_PROCESS_PROFILES", prompt)
+        self.assertIn("I/O profile: peak 40.0 MiB/s total, 12.0 MiB/s writes (includes active disk writes)", prompt)
 
 
 if __name__ == "__main__":

@@ -99,6 +99,31 @@ KNOWN_PROCESS_PROFILES = (
     },
     {
         "names": {
+            "wallpaperaerialsextension",
+            "wallpapervideoextension",
+            "wallpaperimageextension",
+            "wallpaperlegacyextension",
+            "wallpapersettingsintents",
+            "wallpaperagent",
+        },
+        "prefixes": (),
+        "command_contains": (
+            "/System/Library/ExtensionKit/Extensions/Wallpaper",
+            "/System/Library/CoreServices/WallpaperAgent.app",
+        ),
+        "recurrence_group": "macos-wallpaper",
+        "role": "macOS Wallpaper and Aerial video rendering",
+        "default_action": (
+            "Leave it running during aerial playback or wallpaper transitions. "
+            "If elevated CPU or read I/O persists on a static desktop, test switching "
+            "temporarily to a still wallpaper and non-aerial screen saver in "
+            "System Settings -> Wallpaper before using Activity Monitor's Quit."
+        ),
+        "cpu_review_multiplier": 2.0,
+        "io_review_multiplier": 4.0,
+    },
+    {
+        "names": {
             "microsoft edge helper",
             "microsoft edge helper (renderer)",
             "microsoft edge helper (gpu)",
@@ -261,6 +286,82 @@ def known_process_guidance(proc: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def system_component_context(proc: dict[str, Any]) -> dict[str, str] | None:
+    """Identify built-in /System/Library/ Apple components not yet in KNOWN_PROCESS_PROFILES."""
+    command = str(proc.get("command") or "").strip()
+    comm = str(proc.get("comm") or "").strip()
+    executable = comm if comm.startswith("/") else (
+        identity.extract_comm(command) if hasattr(identity, "extract_comm") else command.split()[0] if command else ""
+    )
+    if not executable.startswith("/System/Library/"):
+        return None
+
+    bundle = ""
+    ext_match = re.search(r"/System/Library/ExtensionKit/Extensions/([^/]+\.appex)(?:/|$)", executable)
+    core_match = re.search(r"/System/Library/CoreServices/([^/]+\.app)(?:/|$)", executable)
+    fw_match = re.search(r"/System/Library/(?:Private)?Frameworks/([^/]+\.framework)(?:/|$)", executable)
+    plugin_match = re.search(r"/System/Library/(?:PlugIns|PreferencePanes)/([^/]+)(?:/|$)", executable)
+
+    if ext_match:
+        bundle = ext_match.group(1)
+        kind = f"Built-in macOS ExtensionKit extension ({bundle})"
+    elif core_match:
+        bundle = core_match.group(1)
+        kind = f"Built-in macOS CoreServices app ({bundle})"
+    elif fw_match:
+        bundle = fw_match.group(1)
+        kind = f"Built-in macOS framework helper ({bundle})"
+    elif plugin_match:
+        bundle = plugin_match.group(1)
+        kind = f"Built-in macOS system plug-in ({bundle})"
+    else:
+        bundle = os.path.basename(executable) or _base_name(proc)
+        kind = f"Built-in macOS system binary ({bundle})"
+
+    return {
+        "origin": "macos-system",
+        "kind": kind,
+        "bundle": bundle,
+        "note": "Managed by macOS / System Settings rather than a separate app in /Applications or ~/Applications.",
+        "profile_hint": (
+            "If investigation confirms routine macOS activity, add a profile to "
+            "KNOWN_PROCESS_PROFILES in process_review.py."
+        ),
+    }
+
+
+def _io_profile_summary(proc: dict[str, Any]) -> str | None:
+    """Return a concise read-vs-write I/O characterization when samples are available."""
+    rates = proc.get("io_samples")
+    totals: list[float] = []
+    writes: list[float] = []
+    if isinstance(rates, list):
+        for rate in rates:
+            if not isinstance(rate, dict):
+                continue
+            try:
+                total = float(rate.get("total_mib_s", 0) or 0)
+                write = float(rate.get("write_mib_s", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(total) and total >= 0:
+                totals.append(total)
+            if math.isfinite(write) and write >= 0:
+                writes.append(write)
+    if not totals:
+        return None
+    peak_total = max(totals)
+    if peak_total <= 0:
+        return None
+    peak_write = max(writes, default=0.0)
+    if peak_write <= 0.1 or (peak_write / peak_total) < 0.05:
+        return (
+            f"peak {peak_total:.1f} MiB/s total, {peak_write:.1f} MiB/s writes "
+            "(read-heavy; consistent with media/cache reads rather than disk-writing churn)"
+        )
+    return f"peak {peak_total:.1f} MiB/s total, {peak_write:.1f} MiB/s writes (includes active disk writes)"
+
+
 def should_suppress_process_alert(proc: dict[str, Any], config: dict[str, Any] | None = None) -> bool:
     """Suppress understood macOS work unless recurrence/extreme use warrants review."""
     return triage_process(proc, known_process_guidance(proc), config)["decision"] == "suppress"
@@ -345,12 +446,18 @@ def record_process_keep(
 
 def _known_context(proc: dict[str, Any]) -> list[str]:
     guidance = known_process_guidance(proc)
-    if not guidance:
-        return []
-    return [
-        f"Known macOS role: {guidance['role']}",
-        f"Default handling: {guidance['default_action']}",
-    ]
+    if guidance:
+        return [
+            f"Known macOS role: {guidance['role']}",
+            f"Default handling: {guidance['default_action']}",
+        ]
+    system_ctx = system_component_context(proc)
+    if system_ctx:
+        return [
+            f"Unprofiled macOS component: {system_ctx['kind']}. {system_ctx['note']}",
+            f"Diagnosis hint: {system_ctx['profile_hint']}",
+        ]
+    return []
 
 
 def prompt_process(core: Any, proc: dict[str, Any], snooze_hours: float = 24, keep_days: float = 1) -> str:
@@ -447,10 +554,24 @@ def investigation_prompt(core: Any, proc: dict[str, Any], config: dict[str, Any]
         "",
     ]
     context = _known_context(proc)
-    if context:
+    if guidance and context:
         lines.extend(["Known macOS context:", *[f"- {item}" for item in context]])
         lines.append(f"- Deterministic triage: {resource_triage['decision']} ({resource_triage['reason']})")
         lines.append("")
+    else:
+        system_ctx = system_component_context(proc)
+        if system_ctx:
+            lines.extend(
+                [
+                    "Detected macOS system component (unprofiled):",
+                    f"- Component: {system_ctx['kind']}",
+                    f"- Ownership: {system_ctx['note']}",
+                    f"- Profile candidate: {system_ctx['profile_hint']}",
+                    f"- Deterministic triage: {resource_triage['decision']} ({resource_triage['reason']})",
+                    "",
+                ]
+            )
+    io_profile = _io_profile_summary(proc)
     lines.extend(
         [
             "Process details:",
@@ -458,6 +579,7 @@ def investigation_prompt(core: Any, proc: dict[str, Any], config: dict[str, Any]
             f"- Command: {proc.get('command', '')}",
             f"- CPU: {proc.get('cpu', 0):.1f}%",
             f"- Elapsed: {proc.get('etime', '?')}",
+            *([f"- I/O profile: {io_profile}"] if io_profile else []),
             f"- Reason: {proc.get('reason', '')}",
             f"- Attribution boundary: {ATTRIBUTION_NOTE}",
             "",
