@@ -241,7 +241,7 @@ class ResourceMonitor:
     def state_flush_seconds(self) -> float:
         return max(
             self.interval_seconds,
-            float(self.config.get("resource_monitor_state_flush_seconds", 30)),
+            float(self.config.get("resource_monitor_state_flush_seconds", 300)),
         )
 
     @property

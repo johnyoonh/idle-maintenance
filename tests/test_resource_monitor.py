@@ -110,6 +110,9 @@ class ResourceMonitorTests(unittest.TestCase):
             click_path=self.history,
         )
 
+    def test_default_state_flush_seconds_is_bounded(self):
+        self.assertEqual(self.monitor.state_flush_seconds, 300.0)
+
     def test_default_leave_persists_and_reuses_process_family_backoff(self):
         first = proc(
             command="Cursor --type=renderer --field-trial-handle=one",
