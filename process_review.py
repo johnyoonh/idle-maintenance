@@ -235,10 +235,16 @@ KNOWN_PROCESS_PROFILES = (
 )
 
 PROTECTED_APPLE_DAEMONS = {
-    name for profile in KNOWN_PROCESS_PROFILES for name in profile["names"]
+    name
+    for profile in KNOWN_PROCESS_PROFILES
+    if str(profile.get("action_policy") or "protected") == "protected"
+    for name in profile["names"]
 }
 PROTECTED_PREFIXES = tuple(
-    prefix for profile in KNOWN_PROCESS_PROFILES for prefix in profile["prefixes"]
+    prefix
+    for profile in KNOWN_PROCESS_PROFILES
+    if str(profile.get("action_policy") or "protected") == "protected"
+    for prefix in profile["prefixes"]
 )
 
 
@@ -356,12 +362,15 @@ def _io_profile_summary(proc: dict[str, Any]) -> str | None:
                 continue
             try:
                 total = float(rate.get("total_mib_s", 0) or 0)
+            except (TypeError, ValueError):
+                total = None
+            try:
                 write = float(rate.get("write_mib_s", 0) or 0)
             except (TypeError, ValueError):
-                continue
-            if math.isfinite(total) and total >= 0:
+                write = None
+            if total is not None and math.isfinite(total) and total >= 0:
                 totals.append(total)
-            if math.isfinite(write) and write >= 0:
+            if write is not None and math.isfinite(write) and write >= 0:
                 writes.append(write)
     if not totals:
         return None

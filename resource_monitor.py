@@ -472,16 +472,16 @@ class ResourceMonitor:
                 and previous_guidance.get("recurrence_group") == recurrence_group
             )
 
-        recent_recovery = max(
-            (
-                float(item.get("ended_at", 0) or 0)
-                for item in self.state["incidents"]
-                if same_logical_process(item) and item.get("ended_at")
-            ),
-            default=0.0,
-        )
         recurrence_window = float(self.config.get("resource_monitor_recurrence_seconds", 30 * 60))
-        recurrence = bool(recent_recovery and now - recent_recovery <= recurrence_window)
+        recent_recoveries = [
+            float(item.get("ended_at", 0) or 0)
+            for item in self.state["incidents"]
+            if same_logical_process(item)
+            and item.get("ended_at")
+            and 0 <= now - float(item.get("ended_at", 0) or 0) <= recurrence_window
+        ]
+        recurrence = bool(recent_recoveries)
+        recurrence_count = len(recent_recoveries) + 1 if recurrence else 0
         peak_total = max(item["total_mib_s"] for item in window)
         peak_write = max(item["write_mib_s"] for item in window)
         from process_review import process_keep_is_active
@@ -493,6 +493,7 @@ class ResourceMonitor:
             peak_total_mib_s=peak_total,
             peak_write_mib_s=peak_write,
             recurrence=recurrence,
+            recurrence_count=recurrence_count if recurrence else None,
             window_count=len(window),
         )
         if process_keep_is_active(
@@ -564,6 +565,17 @@ class ResourceMonitor:
             )
             return incident
 
+        self._notify_incident(incident, guidance, resource_triage, now)
+        return incident
+
+    def _notify_incident(
+        self,
+        incident: dict[str, Any],
+        guidance: dict[str, Any] | None,
+        resource_triage: dict[str, Any],
+        now: float,
+    ) -> None:
+        recurrence_group = guidance.get("recurrence_group") if isinstance(guidance, dict) else None
         cooldown_key = (
             "resource_monitor_known_notification_cooldown_seconds"
             if guidance
@@ -571,7 +583,7 @@ class ResourceMonitor:
         )
         cooldown_default = 24 * 3600 if guidance else 6 * 3600
         cooldown = float(self.config.get(cooldown_key, cooldown_default))
-        notification_key = f"group:{recurrence_group}" if recurrence_group else instance
+        notification_key = f"group:{recurrence_group}" if recurrence_group else incident["process_identity"]
         last_value = self.state["notifications"].get(notification_key)
         last_notified = float(last_value) if last_value is not None else None
         if last_notified is None or now - last_notified >= cooldown:
@@ -594,7 +606,69 @@ class ResourceMonitor:
             self.notify_fn(title, message)
             self.state["notifications"][notification_key] = now
             incident["notified_at"] = now
-        return incident
+
+    def _maybe_escalate_suppressed_incident(
+        self,
+        incident: dict[str, Any],
+        proc: dict[str, Any],
+        now: float,
+    ) -> None:
+        if incident.get("prompt_status") != "suppressed":
+            return
+        prior_triage = incident.get("triage") if isinstance(incident.get("triage"), dict) else {}
+        if prior_triage.get("classification") == "process-kept":
+            return
+        from process_review import process_keep_is_active
+
+        if process_keep_is_active(
+            self.config,
+            self._load_process_whitelist(),
+            proc,
+            now=now,
+        ):
+            return
+
+        guidance = incident.get("known_process") if isinstance(incident.get("known_process"), dict) else _known_process_guidance(proc)
+        escalated = triage_process(
+            proc,
+            guidance,
+            self.config,
+            peak_total_mib_s=float(incident.get("peak_total_mib_s", 0) or 0),
+            peak_write_mib_s=float(incident.get("peak_write_mib_s", 0) or 0),
+            recurrence=False,
+            window_count=max(2, int(self.config.get("resource_monitor_min_consecutive_windows", 2))),
+        )
+        duration = max(0.0, now - float(incident.get("started_at", now) or now))
+        sustained_limit = max(
+            0.0,
+            float(self.config.get("resource_monitor_suppressed_escalation_seconds", 15 * 60)),
+        )
+        if escalated["decision"] != "review" and sustained_limit > 0 and duration >= sustained_limit:
+            minutes = max(1, int(round(duration / 60.0)))
+            escalated = {
+                "decision": "review",
+                "classification": "routine-known" if guidance else prior_triage.get("classification", "unknown"),
+                "reason": (
+                    f"Sustained high I/O persisted continuously for {minutes}m "
+                    "without cooling."
+                ),
+                "guidance": guidance,
+            }
+        if escalated["decision"] != "review":
+            return
+
+        incident["triage"] = escalated
+        incident["prompt_status"] = "queued"
+        if incident["id"] not in self.state["pending_prompts"]:
+            self.state["pending_prompts"].append(incident["id"])
+        recurrence_group = guidance.get("recurrence_group") if isinstance(guidance, dict) else None
+        self._history(
+            "escalated",
+            incident,
+            reason=escalated["reason"],
+            recurrence_group=recurrence_group,
+        )
+        self._notify_incident(incident, guidance, escalated, now)
 
     def _deliver_prompt(self, incident: dict[str, Any], now: float) -> bool:
         """Deliver a queued prompt only if input is still idle at presentation time."""
@@ -782,6 +856,10 @@ class ResourceMonitor:
         if not aggregate_hot:
             self._windows.clear()
 
+        required = max(1, int(self.config.get("process_io_required_intervals", 2)))
+        min_consecutive = max(1, int(self.config.get("resource_monitor_min_consecutive_windows", 2)))
+        needed_windows = max(2, required, min_consecutive)
+
         for pid, proc in current.items():
             instance = process_instance_id(proc)
             old = previous.get(pid)
@@ -795,7 +873,7 @@ class ResourceMonitor:
             if aggregate_hot and not active_id:
                 window = self._windows.setdefault(instance, [])
                 window.append(interval)
-                del window[:-2]
+                del window[:-needed_windows]
                 tracked_instances.add(instance)
             else:
                 self._windows.pop(instance, None)
@@ -814,11 +892,9 @@ class ResourceMonitor:
                     )
                     if interval["qualified"]:
                         incident["cool_samples"] = 0
+                        self._maybe_escalate_suppressed_incident(incident, proc, observed_at)
 
             if window is not None:
-                required = max(1, int(self.config.get("process_io_required_intervals", 2)))
-                min_consecutive = max(1, int(self.config.get("resource_monitor_min_consecutive_windows", 2)))
-                needed_windows = max(2, min_consecutive)
                 minimum = float(self.config.get("process_io_minimum_window_mib", 384)) * MIB
                 qualifying = sum(bool(item.get("qualified")) for item in window)
                 total_bytes = sum(int(item.get("total_bytes", 0)) for item in window)

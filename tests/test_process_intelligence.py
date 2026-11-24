@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 
 import process_identity as identity
 from process_review import (
+    PROTECTED_APPLE_DAEMONS,
+    _io_profile_summary,
     _known_context,
     investigation_prompt,
     known_process_guidance,
@@ -626,6 +628,181 @@ class SmartProcessIntelligenceTests(unittest.TestCase):
         self.assertIn("Managed by macOS / System Settings", prompt)
         self.assertIn("KNOWN_PROCESS_PROFILES", prompt)
         self.assertIn("I/O profile: peak 40.0 MiB/s total, 12.0 MiB/s writes (includes active disk writes)", prompt)
+
+    def test_monitor_opens_incident_when_min_consecutive_windows_exceeds_two(self):
+        with tempfile.TemporaryDirectory() as directory:
+            notifications = []
+            config = {
+                "process_high_io_total_mib_per_second": 30.0,
+                "process_high_io_write_mib_per_second": 15.0,
+                "process_io_minimum_window_mib": 256,
+                "process_io_required_intervals": 2,
+                "resource_monitor_min_consecutive_windows": 4,
+                "system_disk_busy_mib_per_second": 50,
+                "resource_monitor_interval_seconds": 10,
+            }
+            monitor = ResourceMonitor(
+                config,
+                state_path=Path(directory) / "state.json",
+                history_path=Path(directory) / "history.jsonl",
+                now_fn=lambda: 1000,
+                notify_fn=lambda title, message: notifications.append((title, message)),
+                identity_reader=lambda _pid: None,
+            )
+            status = {"available": True, "mib_per_second": 80, "error": ""}
+            snaps = [
+                proc(pid=90, command="/usr/local/bin/synthetic-io", comm="synthetic-io", read=i * 500 * MIB)
+                for i in range(5)
+            ]
+            for idx in range(4):
+                monitor.observe(
+                    {90: snaps[idx]},
+                    {90: snaps[idx + 1]},
+                    status,
+                    seconds=10,
+                    now=1000 + (idx + 1) * 10,
+                )
+                if idx < 3:
+                    self.assertEqual([], monitor.state["incidents"])
+            self.assertEqual(1, len(monitor.state["incidents"]))
+            self.assertEqual("queued", monitor.state["incidents"][0]["prompt_status"])
+            self.assertEqual(1, len(notifications))
+
+    def test_suppressed_active_wallpaper_incident_escalates_on_duration_and_extreme_spike(self):
+        comm = (
+            "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex"
+            "/Contents/MacOS/WallpaperAerialsExtension"
+        )
+        status = {"available": True, "mib_per_second": 80, "error": ""}
+
+        # (a) Sustained continuous duration escalation
+        with tempfile.TemporaryDirectory() as directory:
+            notifications = []
+            config = {
+                "process_high_io_total_mib_per_second": 30.0,
+                "process_high_io_write_mib_per_second": 15.0,
+                "process_io_minimum_window_mib": 256,
+                "process_io_required_intervals": 2,
+                "system_disk_busy_mib_per_second": 50,
+                "resource_monitor_interval_seconds": 10,
+                "resource_monitor_suppressed_escalation_seconds": 60,
+            }
+            monitor = ResourceMonitor(
+                config,
+                state_path=Path(directory) / "state.json",
+                history_path=Path(directory) / "history.jsonl",
+                now_fn=lambda: 1000,
+                notify_fn=lambda title, message: notifications.append((title, message)),
+                identity_reader=lambda _pid: None,
+            )
+            p0 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=0)
+            p1 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=500 * MIB)
+            p2 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=1000 * MIB)
+            p3 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=1500 * MIB)
+            monitor.observe({748: p0}, {748: p1}, status, seconds=10, now=1010)
+            monitor.observe({748: p1}, {748: p2}, status, seconds=10, now=1020)
+            self.assertEqual("suppressed", monitor.state["incidents"][0]["prompt_status"])
+            self.assertEqual([], notifications)
+
+            # Still continuously hot 60s later -> escalates
+            monitor.observe({748: p2}, {748: p3}, status, seconds=10, now=1080)
+            incident = monitor.state["incidents"][0]
+            self.assertEqual("queued", incident["prompt_status"])
+            self.assertIn("persisted continuously", incident["triage"]["reason"])
+            self.assertEqual([incident["id"]], monitor.state["pending_prompts"])
+            self.assertEqual(1, len(notifications))
+
+        # (b) Extreme spike while already active escalates immediately
+        with tempfile.TemporaryDirectory() as directory:
+            notifications = []
+            config = {
+                "process_high_io_total_mib_per_second": 30.0,
+                "process_high_io_write_mib_per_second": 15.0,
+                "process_io_minimum_window_mib": 256,
+                "process_io_required_intervals": 2,
+                "system_disk_busy_mib_per_second": 50,
+                "resource_monitor_interval_seconds": 10,
+                "resource_monitor_suppressed_escalation_seconds": 900,
+            }
+            monitor = ResourceMonitor(
+                config,
+                state_path=Path(directory) / "state.json",
+                history_path=Path(directory) / "history.jsonl",
+                now_fn=lambda: 1000,
+                notify_fn=lambda title, message: notifications.append((title, message)),
+                identity_reader=lambda _pid: None,
+            )
+            p0 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=0)
+            p1 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=500 * MIB)
+            p2 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=1000 * MIB)
+            p3 = proc(pid=748, command=comm, comm=comm, cpu=25.0, read=2500 * MIB)  # 150 MiB/s > 120 MiB/s
+            monitor.observe({748: p0}, {748: p1}, status, seconds=10, now=1010)
+            monitor.observe({748: p1}, {748: p2}, status, seconds=10, now=1020)
+            self.assertEqual("suppressed", monitor.state["incidents"][0]["prompt_status"])
+
+            monitor.observe({748: p2}, {748: p3}, status, seconds=10, now=1030)
+            incident = monitor.state["incidents"][0]
+            self.assertEqual("queued", incident["prompt_status"])
+            self.assertIn("exceeded the review ceiling", incident["triage"]["reason"])
+            self.assertEqual(1, len(notifications))
+
+    def test_monitor_passes_recurrence_count_for_routine_recurrence_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            notifications = []
+            config = {
+                "process_high_io_total_mib_per_second": 30.0,
+                "process_high_io_write_mib_per_second": 15.0,
+                "process_io_minimum_window_mib": 256,
+                "process_io_required_intervals": 2,
+                "system_disk_busy_mib_per_second": 50,
+                "resource_monitor_interval_seconds": 10,
+                "resource_monitor_recovery_cool_samples": 1,
+                "resource_monitor_recurrence_seconds": 30 * 60,
+                "process_routine_recurrence_threshold": 3,
+            }
+            monitor = ResourceMonitor(
+                config,
+                state_path=Path(directory) / "state.json",
+                history_path=Path(directory) / "history.jsonl",
+                now_fn=lambda: 1000,
+                notify_fn=lambda title, message: notifications.append((title, message)),
+                identity_reader=lambda _pid: None,
+            )
+            comm = (
+                "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex"
+                "/Contents/MacOS/WallpaperAerialsExtension"
+            )
+            status_hot = {"available": True, "mib_per_second": 80, "error": ""}
+            status_cool = {"available": True, "mib_per_second": 1, "error": ""}
+
+            for cycle in range(3):
+                base_t = 1000 + cycle * 200
+                start_id = 100 + cycle
+                pid = 748 + cycle
+                a = proc(pid=pid, command=comm, comm=comm, read=0, start=start_id)
+                b = proc(pid=pid, command=comm, comm=comm, read=500 * MIB, start=start_id)
+                c = proc(pid=pid, command=comm, comm=comm, read=1000 * MIB, start=start_id)
+                cool = proc(pid=pid, command=comm, comm=comm, read=1001 * MIB, start=start_id)
+                monitor.observe({pid: a}, {pid: b}, status_hot, seconds=10, now=base_t + 10)
+                monitor.observe({pid: b}, {pid: c}, status_hot, seconds=10, now=base_t + 20)
+                if cycle < 2:
+                    self.assertEqual("suppressed", monitor.state["incidents"][-1]["prompt_status"])
+                    monitor.observe({pid: c}, {pid: cool}, status_cool, seconds=10, now=base_t + 30)
+                else:
+                    self.assertEqual("queued", monitor.state["incidents"][-1]["prompt_status"])
+                    self.assertEqual("review", monitor.state["incidents"][-1]["triage"]["decision"])
+            self.assertEqual(1, len(notifications))
+
+    def test_protected_apple_daemons_excludes_graceful_quit_and_io_summary_tolerates_malformed_write(self):
+        self.assertIn("wallpaperagent", PROTECTED_APPLE_DAEMONS)
+        self.assertNotIn("wallpaperaerialsextension", PROTECTED_APPLE_DAEMONS)
+        self.assertNotIn("google chrome", PROTECTED_APPLE_DAEMONS)
+
+        summary = _io_profile_summary(
+            {"io_samples": [{"total_mib_s": 50.0, "write_mib_s": "invalid"}]}
+        )
+        self.assertIsNotNone(summary)
+        self.assertIn("peak 50.0 MiB/s total, 0.0 MiB/s writes (read-heavy;", summary)
 
 
 if __name__ == "__main__":
