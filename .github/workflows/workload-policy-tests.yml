@@ -1,0 +1,32 @@
+name: Workload policy tests
+
+on:
+  pull_request:
+    paths:
+      - "workload_policy.py"
+      - "idle_config.py"
+      - "maint.py"
+      - "maintenance_core.py"
+      - "maintenance_status_extended.py"
+      - "storage_cleanup.py"
+      - "tests/test_workload_policy.py"
+      - ".github/workflows/workload-policy-tests.yml"
+  workflow_dispatch:
+
+jobs:
+  workload-policy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify policy and unchanged personal behavior
+        run: |
+          python -m unittest discover -s tests -p 'test_workload_policy.py' -v
+          python -m unittest discover -s tests -p 'test_maint.py' -v
+          python -m unittest discover -s tests -p 'test_idle_config*.py' -v
+          python -m unittest discover -s tests -p 'test_maintenance_status*.py' -v
+          python -m unittest discover -s tests -p 'test_storage_cleanup.py' -v

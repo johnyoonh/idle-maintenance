@@ -151,6 +151,27 @@ Logs:
 
 Deferral log lines include current power source, idle seconds, and 1-minute load so it is clear why work did not run.
 
+### Optional shared-workstation workload guard
+
+Keyboard inactivity does not establish that a detached build or remote agent has
+finished. The opt-in workload policy reads a bounded, user-local JSON provider
+and defers work on active jobs, ambiguous/stale ownership, reservations or failed
+status checks. Shared-worker configuration starts in advisory mode. No new
+daemon, process inspection or automatic cancellation is installed.
+
+```bash
+maint workload status --json
+maint workload plan --json
+maint workload release --confirm
+```
+
+The plan is read-only. Explicit release delegates only completed owned resources
+to the configured controller; it never passes cancellation options. See
+[workload policy](docs/workload-policy.md) for the provider contract, one-line
+integration with the existing scheduled runner, verification and rollback. The
+external scheduler must be wired through this guard before claiming its tasks
+are protected; repository installation alone cannot change that scheduler.
+
 ## Guarded Time Machine backups (opt-in)
 
 Apple Time Machine backups can be gated on 8 PM–7 AM local time, 30 minutes of

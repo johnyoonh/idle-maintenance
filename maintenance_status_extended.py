@@ -12,6 +12,7 @@ from typing import Any
 import maintenance_status as base
 from app_actions import app_action_status
 from shortcut_review import normalize_command
+from workload_policy import collect_policy
 
 WATCHER_PATTERN = "[i]dle_watcher.py"
 
@@ -104,7 +105,12 @@ def render_text(status: dict[str, Any]) -> str:
     if watcher.get("error"):
         watcher_section.append(f"- Status error: {watcher['error']}")
 
+    workload = status.get("workload_policy", {})
+    workload_section = (["Workload policy:", f"- {workload['summary']}"]
+                        if workload.get("enabled") else [])
     section = app_action_section + [""] + watcher_section
+    if workload_section:
+        section += [""] + workload_section
     base_text = str(status.get("text") or "").rstrip()
     marker = "\n\nRunner details:"
     if marker in base_text:
@@ -137,6 +143,7 @@ def collect_status(
         command_runner=command_runner,
         home=root,
     )
+    status["workload_policy"] = collect_policy(config, runner=command_runner, home=root, now=current)
     status["text"] = render_text(status)
     return status
 
