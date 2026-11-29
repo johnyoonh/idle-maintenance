@@ -89,6 +89,15 @@ def show_next_suggestion():
 
 
 def run_command(suggestion, runner=subprocess.run):
+    from idle_config import load_config
+    from workload_policy import collect_policy, DEFERRED
+
+    workload = collect_policy(load_config(BASE_DIR))
+    # `maint run` is an explicit user decision, but not permission to interrupt
+    # active/unknown work. Advisory-only affects scheduled execution separately.
+    if workload["enabled"] and not workload["maintenance_ready"]:
+        print(workload["summary"], file=sys.stderr)
+        return DEFERRED
     print(f"\033[1;32m→ Running:\033[0m {suggestion['description']}")
     print(f"\033[90m$ {suggestion['command']}\033[0m\n")
     result = runner(suggestion["command"], shell=True, check=False)
@@ -184,6 +193,10 @@ Commands:
   later [script-id]     Defer it for its normal frequency
   enable <script-id>    Re-enable a dismissed suggestion
   status [--json]       Show scheduled and interactive maintenance status
+  workload status|plan|gate|release [--json] [--confirm]
+                        Inspect optional workload policy; release only completed resources
+  workload run -- <command> [arguments]
+                        Gate an existing scheduled runner without changing its guards
   shortcuts [--provider keyboard|apple] [--json]
                         Open the selected provider, or the least-recently shown one
 
@@ -220,6 +233,10 @@ def parse_shortcut_provider(argv):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "workload":
+        from workload_policy import main as workload_main
+
+        return workload_main(args[1:])
     command, script_id, include_all, as_json = parse_args(args)
     if command == "help":
         print_help()
