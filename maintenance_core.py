@@ -1028,6 +1028,12 @@ def terminate_app_processes(
 
 
 def delete_app(app_path, config):
+    from workload_policy import collect_policy
+
+    workload = collect_policy(config)
+    if not workload["may_run"]:
+        log(workload["summary"])
+        return False
     cleanup, hooks = app_cleanup_config(config)
     restore_source = get_restore_source(config, app_path)
     allow_unknown = bool(cleanup.get("allow_unknown_restore_source", False))
@@ -1099,6 +1105,14 @@ def delete_app(app_path, config):
 
 def main():
     process_only = len(sys.argv) > 1 and sys.argv[1] == "--process-audit"
+    from workload_policy import collect_policy
+
+    config = load_config(BASE_DIR)
+    workload = collect_policy(config)
+    if not workload["may_run"]:
+        # No queue, lock, audit or process sampling on the deferred path.
+        print(workload["summary"], file=sys.stderr)
+        return
 
     if is_running():
         log("Already running (lock file active). Exiting.")
@@ -1107,7 +1121,6 @@ def main():
     create_lock()
 
     try:
-        config = load_config(BASE_DIR)
         if process_only:
             run_process_audit(config)
             return

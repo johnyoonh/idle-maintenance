@@ -2,6 +2,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = (
+    "workload_policy.py",
     "activity_intelligence.py",
     "maint.py",
     "maintenance_logger.py",
