@@ -115,3 +115,56 @@ class RecommendationsTests(unittest.TestCase):
             self.assertNotIn(str(Path.home()), md)
             self.assertIn("com.example.worker", md)
             self.assertIn("42.5 MiB", md)
+
+    def test_clouddrive_archives_review_and_urgent_tiers(self) -> None:
+        review_status = {
+            "clouddrive_archives": {
+                "available": True,
+                "total_bytes": 512 * 1024 * 1024,
+                "items": [
+                    {"name": "cleanup-2026-10-01", "age_days": 45.0, "bytes": 512 * 1024 * 1024, "tier": "review"}
+                ],
+            }
+        }
+        recs_review = recommendations.build_recommendations({}, storage_status=review_status)
+        self.assertEqual(len(recs_review), 1)
+        self.assertEqual(recs_review[0]["key"], "clouddrive-archives:review")
+        self.assertEqual(recs_review[0]["severity"], "low")
+        self.assertIn(">30d", recs_review[0]["title"])
+
+        urgent_status = {
+            "clouddrive_archives": {
+                "available": True,
+                "total_bytes": 2 * 1024**3,
+                "items": [
+                    {"name": "contactsd-backup-20260606", "age_days": 120.0, "bytes": 2 * 1024**3, "tier": "urgent"}
+                ],
+            },
+            "disk_watermark": {"status": "urgent", "free_gib": 42.0},
+        }
+        recs_urgent = recommendations.build_recommendations({}, storage_status=urgent_status)
+        by_key = {r["key"]: r for r in recs_urgent}
+        self.assertEqual(by_key["clouddrive-archives:urgent"]["severity"], "medium")
+        self.assertIn(">90d", by_key["clouddrive-archives:urgent"]["title"])
+        self.assertEqual(by_key["disk-watermark:urgent"]["severity"], "high")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            audit_path = tmp_path / "audit.json"
+            storage_path = tmp_path / "status.json"
+            rec_state = tmp_path / "rec_state.json"
+            out_path = tmp_path / "idle-recommendations.md"
+            audit_path.write_text("{}", encoding="utf-8")
+            storage_path.write_text(json.dumps(urgent_status), encoding="utf-8")
+
+            summary = recommendations.sync_recommendations(
+                audit_state_path=audit_path,
+                rec_state_path=rec_state,
+                out_path=out_path,
+                storage_status_path=storage_path,
+                now=9000.0,
+            )
+            self.assertEqual(summary["total"], 2)
+            md = out_path.read_text(encoding="utf-8")
+            self.assertIn("contactsd-backup-20260606", md)
+            self.assertIn("42.0 GiB free", md)

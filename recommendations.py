@@ -22,11 +22,18 @@ def normalize_path(text: str, home: Path | None = None) -> str:
     return out.replace(h, "~")
 
 
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / (1024**3):.1f} GiB"
+    return f"{num_bytes / (1024**2):.1f} MiB"
+
+
 def build_recommendations(
     audit_data: dict[str, Any] | None,
     stale_apps: list[str] | None = None,
     *,
     home: Path | None = None,
+    storage_status: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     recs: list[dict[str, str]] = []
     data = audit_data or {}
@@ -85,6 +92,43 @@ def build_recommendations(
                 "action": "Review in next capped interactive session or uninstall unused bundles.",
             }
         )
+
+    storage = storage_status or {}
+    watermark = storage.get("disk_watermark") or {}
+    if watermark.get("status") == "urgent":
+        free_gib = watermark.get("free_gib", "?")
+        recs.append(
+            {
+                "key": "disk-watermark:urgent",
+                "severity": "high",
+                "title": f"Low internal SSD space ({free_gib} GiB free)",
+                "detail": "Root volume free space dropped below the 50 GiB urgent watermark.",
+                "action": "Inspect large worktrees/caches or run `tmutil thinlocalsnapshots / 100000000000 4`.",
+            }
+        )
+
+    archives = storage.get("clouddrive_archives") or {}
+    archive_items = archives.get("items") or []
+    if archive_items:
+        has_urgent = any(item.get("tier") == "urgent" for item in archive_items)
+        severity = "medium" if has_urgent else "low"
+        key = "clouddrive-archives:urgent" if has_urgent else "clouddrive-archives:review"
+        age_label = ">90d" if has_urgent else ">30d"
+        total_bytes = int(archives.get("total_bytes") or sum(int(item.get("bytes") or 0) for item in archive_items))
+        shown = [
+            f"`{item.get('name')}` ({item.get('age_days')}d)"
+            for item in archive_items[:5]
+            if item.get("name")
+        ]
+        recs.append(
+            {
+                "key": key,
+                "severity": severity,
+                "title": f"Triage {len(archive_items)} aged CloudDrive archive item(s) ({age_label}, {_format_bytes(total_bytes)})",
+                "detail": "Items: " + ", ".join(shown),
+                "action": "Move keepers to `/Volumes/CloudDrive/Archives/Documents/` and delete expired staging folders.",
+            }
+        )
     return recs
 
 
@@ -133,12 +177,18 @@ def sync_recommendations(
     rec_state_path: Path | None = None,
     out_path: Path | None = None,
     stale_apps: list[str] | None = None,
+    storage_status_path: Path | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     h = Path.home()
     audit_path = audit_state_path or (h / ".local/state/idle-maintenance/system_io_audit.json")
     state_path = rec_state_path or (h / "Library/Application Support/idle-maintenance/recommendation_state.json")
     target = out_path or (h / "Library/Mobile Documents/iCloud~md~obsidian/Documents/wiki/99_meta/system/idle-recommendations.md")
+    storage_path = storage_status_path or (
+        (h / "Library/Logs/system-storage-maintenance/status.json")
+        if audit_state_path is None
+        else None
+    )
 
     audit_data: dict[str, Any] = {}
     if audit_path.is_file():
@@ -147,6 +197,13 @@ def sync_recommendations(
         except Exception:
             audit_data = {}
 
+    storage_status: dict[str, Any] = {}
+    if storage_path is not None and storage_path.is_file():
+        try:
+            storage_status = json.loads(storage_path.read_text(encoding="utf-8"))
+        except Exception:
+            storage_status = {}
+
     prev_state: dict[str, Any] = {}
     if state_path.is_file():
         try:
@@ -154,7 +211,12 @@ def sync_recommendations(
         except Exception:
             prev_state = {}
 
-    recs = build_recommendations(audit_data, stale_apps=stale_apps, home=h)
+    recs = build_recommendations(
+        audit_data,
+        stale_apps=stale_apps,
+        home=h,
+        storage_status=storage_status,
+    )
     fresh, next_state = filter_active_recommendations(recs, prev_state, now=now)
 
     target.parent.mkdir(parents=True, exist_ok=True)
