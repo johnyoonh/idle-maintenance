@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from idle_config import APP_SUPPORT_DIR, atomic_write_json, load_config, sample_disk_activity
-from idle_gate import idle_window_contains, read_idle_seconds
+from idle_gate import evaluate_idle_gate, idle_window_contains, read_idle_seconds, read_idle_state
 from maintenance_logger import log_slowdown, log_timeout, track_slowdown
 import process_identity as identity
 from process_triage import triage_process
@@ -209,6 +209,7 @@ class ResourceMonitor:
         identity_reader: Callable[[int], dict[str, Any] | None] = identity.read,
         return_fn: Callable[[], Any] | None = None,
         idle_provider: Callable[[], float | None] = read_idle_seconds,
+        idle_state_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.config = config or load_config(os.path.dirname(__file__))
         self.state_path = Path(state_path)
@@ -225,6 +226,8 @@ class ResourceMonitor:
         self.identity_reader = identity_reader
         self.return_fn = return_fn or self._return_default
         self.idle_provider = idle_provider
+        self.idle_state_provider = idle_state_provider
+        self._last_idle_state: dict[str, Any] | None = None
         self.state = _read_json(self.state_path)
         self._windows: dict[str, list[dict[str, Any]]] = {}
         self._history_dirty = True
@@ -670,6 +673,34 @@ class ResourceMonitor:
         )
         self._notify_incident(incident, guidance, escalated, now)
 
+    def _current_idle_state(self, *, idle_seconds_override: float | None = None) -> dict[str, Any]:
+        if self.idle_state_provider is not None:
+            state = dict(self.idle_state_provider() or {})
+            if idle_seconds_override is not None and state.get("idle_seconds") is None:
+                state["idle_seconds"] = idle_seconds_override
+            self._last_idle_state = state
+            return state
+        if self.idle_provider is read_idle_seconds:
+            state = read_idle_state(base_dir=os.path.dirname(__file__))
+            if idle_seconds_override is not None and state.get("idle_seconds") is None:
+                state["idle_seconds"] = idle_seconds_override
+            self._last_idle_state = state
+            return state
+        sampled = idle_seconds_override if idle_seconds_override is not None else self.idle_provider()
+        state = {
+            "source": "custom-idle-provider",
+            "idle_seconds": sampled,
+            "screen_locked": False,
+            "display_asleep": False,
+            "on_console": True,
+            "prevent_display_sleep": False,
+            "display_sleep_blockers": [],
+            "frontmost_app": "",
+            "frontmost_fullscreen": False,
+        }
+        self._last_idle_state = state
+        return state
+
     def _deliver_prompt(self, incident: dict[str, Any], now: float) -> bool:
         """Deliver a queued prompt only if input is still idle at presentation time."""
         if incident.get("status", "active") != "active":
@@ -703,11 +734,14 @@ class ResourceMonitor:
                     prompt_idle_max_seconds = float(
                         self.config.get("review_prompt_idle_max_seconds", 0)
                     )
-                    if not idle_window_contains(
-                        self.idle_provider(),
-                        prompt_idle_seconds,
-                        prompt_idle_max_seconds,
-                    ):
+                    fresh_state = self._current_idle_state()
+                    eligible, _reason = evaluate_idle_gate(
+                        fresh_state,
+                        self.config,
+                        minimum_seconds=prompt_idle_seconds,
+                        maximum_seconds=prompt_idle_max_seconds,
+                    )
+                    if not eligible:
                         return False
                     try:
                         action = self.prompt_fn(current, incident)
@@ -739,7 +773,13 @@ class ResourceMonitor:
         ]
         return True
 
-    def _handle_idle_return(self, idle_seconds: float, now: float) -> None:
+    def _handle_idle_return(
+        self,
+        idle_seconds: float,
+        now: float,
+        *,
+        idle_state: dict[str, Any] | None = None,
+    ) -> None:
         active_cutoff = max(
             0.0,
             float(self.config.get("return_active_cutoff_seconds", 30)),
@@ -756,16 +796,33 @@ class ResourceMonitor:
             float(self.config.get("idle_threshold_minutes", 10)),
         ) * 60
 
-        # Review only from a fresh HID sample beyond the quiet-input threshold.
-        # Active input and unknown readings leave the incident queued.
+        effective_state = (
+            dict(idle_state)
+            if isinstance(idle_state, dict)
+            else self._current_idle_state(idle_seconds_override=idle_seconds)
+        )
+        if effective_state.get("idle_seconds") is None:
+            effective_state["idle_seconds"] = idle_seconds
+        gate_ok, _gate_reason = evaluate_idle_gate(
+            effective_state,
+            self.config,
+            minimum_seconds=prompt_idle_seconds,
+            maximum_seconds=prompt_idle_max_seconds,
+        )
+        focus_suppressed = (
+            self._is_focus_suppressed()
+            if effective_state.get("source") != "native"
+            else False
+        )
+
+        # Review only from a fresh HID sample beyond the quiet-input threshold,
+        # when unlocked, awake, and not in media/fullscreen/call focus.
         self.state["idle_armed"] = False
         prompt_delivered = False
         if (
             self.state.get("pending_prompts")
-            and idle_window_contains(
-                idle_seconds, prompt_idle_seconds, prompt_idle_max_seconds
-            )
-            and not self._is_focus_suppressed()
+            and gate_ok
+            and not focus_suppressed
         ):
             for incident_id in list(self.state["pending_prompts"]):
                 incident = self._incident_by_id(incident_id)
@@ -792,9 +849,8 @@ class ResourceMonitor:
         if (
             not self.state.get("return_pending")
             or prompt_delivered
-            or not idle_window_contains(
-                idle_seconds, prompt_idle_seconds, prompt_idle_max_seconds
-            )
+            or not gate_ok
+            or focus_suppressed
         ):
             return
 
@@ -806,11 +862,17 @@ class ResourceMonitor:
         if last_triggered and now - last_triggered < cooldown:
             return
 
-        if not idle_window_contains(
-            self.idle_provider(), prompt_idle_seconds, prompt_idle_max_seconds
-        ):
+        fresh_state = self._current_idle_state()
+        fresh_ok, _fresh_reason = evaluate_idle_gate(
+            fresh_state,
+            self.config,
+            minimum_seconds=prompt_idle_seconds,
+            maximum_seconds=prompt_idle_max_seconds,
+        )
+        if not fresh_ok:
             return
 
+        previous_last_return = self.state.get("last_return_flow_at")
         self.state["return_pending"] = False
         self.state["last_return_flow_at"] = now
         with track_slowdown("resource_monitor", "return_flow", threshold=5.0):
@@ -823,11 +885,19 @@ class ResourceMonitor:
                     "last_error_at": now,
                 }
             else:
-                self.state["return_health"] = {
-                    "last_error": "",
-                    "last_success_at": now,
-                    "fallback": bool(result.get("fallback")) if isinstance(result, dict) else False,
-                }
+                if isinstance(result, dict) and result.get("deferred"):
+                    self.state["return_pending"] = True
+                    self.state["last_return_flow_at"] = previous_last_return or 0.0
+                    prior = dict(self.state.get("return_health") or {})
+                    prior["last_deferred_at"] = now
+                    prior["last_deferred_reason"] = str(result.get("reason") or "not-idle")
+                    self.state["return_health"] = prior
+                else:
+                    self.state["return_health"] = {
+                        "last_error": "",
+                        "last_success_at": now,
+                        "fallback": bool(result.get("fallback")) if isinstance(result, dict) else False,
+                    }
 
     def observe(
         self,
@@ -837,6 +907,7 @@ class ResourceMonitor:
         *,
         seconds: float | None = None,
         idle_seconds: float | None = None,
+        idle_state: dict[str, Any] | None = None,
         idle_sample_fresh: bool = True,
         now: float | None = None,
     ) -> bool:
@@ -946,7 +1017,11 @@ class ResourceMonitor:
 
         idle_sample_available = idle_seconds is not None
         if idle_sample_available and idle_sample_fresh:
-            self._handle_idle_return(float(idle_seconds), observed_at)
+            self._handle_idle_return(
+                float(idle_seconds),
+                observed_at,
+                idle_state=idle_state,
+            )
         prompt_health = self.state.get("prompt_health") if isinstance(self.state.get("prompt_health"), dict) else {}
         return_health = self.state.get("return_health") if isinstance(self.state.get("return_health"), dict) else {}
         new_error = "" if available else str(system_status.get("error") or "iostat unavailable")
@@ -1054,6 +1129,7 @@ def run_monitor(
         previous: dict[int, dict[str, Any]] = {}
         next_idle_poll_at = 0.0
         cached_idle_seconds: float | None = None
+        cached_idle_state: dict[str, Any] | None = None
         while not stop:
             status = disk(monitor.interval_seconds)
             available = bool(status.get("available"))
@@ -1066,18 +1142,28 @@ def run_monitor(
             now_mono = monotonic_fn()
             idle_sample_fresh = False
             if now_mono >= next_idle_poll_at:
-                cached_idle_seconds = idle_provider()
+                if idle_provider is read_idle_seconds:
+                    cached_idle_state = read_idle_state(base_dir=os.path.dirname(__file__))
+                    cached_idle_seconds = cached_idle_state.get("idle_seconds")
+                else:
+                    cached_idle_state = None
+                    cached_idle_seconds = idle_provider()
                 next_idle_poll_at = now_mono + monitor.idle_poll_seconds
                 idle_sample_fresh = True
             idle_seconds = cached_idle_seconds
 
+            observe_kwargs: dict[str, Any] = {
+                "seconds": monitor.interval_seconds,
+                "idle_seconds": idle_seconds,
+                "idle_sample_fresh": idle_sample_fresh,
+            }
+            if cached_idle_state is not None:
+                observe_kwargs["idle_state"] = cached_idle_state
             lifecycle_changed = monitor.observe(
                 previous if aggregate_hot else {},
                 current,
                 status,
-                seconds=monitor.interval_seconds,
-                idle_seconds=idle_seconds,
-                idle_sample_fresh=idle_sample_fresh,
+                **observe_kwargs,
             )
             if lifecycle_changed is True and bool(cfg.get("activity_intelligence_enabled", True)):
                 try:

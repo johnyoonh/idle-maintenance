@@ -150,6 +150,54 @@ def enqueue_trash_action(
     return dict(job)
 
 
+def enqueue_trash_batch(
+    app_paths: list[str],
+    *,
+    state_path: str = STATE_PATH,
+    lock_path: str | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Durably enqueue multiple Trash requests atomically in one lock acquisition."""
+    if not app_paths:
+        return []
+    requested = time.time() if now is None else float(now)
+    normalized: list[str] = []
+    for raw in app_paths:
+        path = os.path.abspath(os.path.expanduser(str(raw)))
+        if not path or path == os.path.sep:
+            raise ValueError("invalid application path")
+        if path not in normalized:
+            normalized.append(path)
+
+    queued: list[dict[str, Any]] = []
+    with _locked_state(state_path, lock_path=lock_path, now=requested) as state:
+        active_by_path = {
+            str(existing.get("app_path")): existing
+            for existing in state["jobs"]
+            if existing.get("state") in ACTIVE_STATES and existing.get("app_path")
+        }
+        for offset, path in enumerate(normalized):
+            existing = active_by_path.get(path)
+            if existing is not None:
+                queued.append(dict(existing))
+                continue
+            job = {
+                "id": uuid.uuid4().hex,
+                "action": "trash",
+                "app_path": path,
+                "state": "pending",
+                "requested_at": requested + offset * 1e-6,
+                "started_at": None,
+                "finished_at": None,
+                "error": "",
+                "result": {},
+            }
+            state["jobs"].append(job)
+            active_by_path[path] = job
+            queued.append(dict(job))
+    return queued
+
+
 def active_action_paths(
     *,
     state_path: str = STATE_PATH,
@@ -223,6 +271,36 @@ def _claim_next_job(
                     job["error"] = ""
                     claimed = dict(job)
                     break
+        elif worker_lock_fileno is not None:
+            try:
+                fcntl.flock(worker_lock_fileno, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    return claimed
+
+
+def _claim_pending_batch(
+    *,
+    state_path: str,
+    lock_path: str | None,
+    now: float,
+    worker_lock_fileno: int | None = None,
+) -> list[dict[str, Any]]:
+    claimed: list[dict[str, Any]] = []
+    with _locked_state(state_path, lock_path=lock_path, now=now) as state:
+        pending = [job for job in state["jobs"] if job.get("state") == "pending"]
+        pending.sort(key=lambda job: float(job.get("requested_at") or 0))
+        if pending:
+            target_ids = {job.get("id") for job in pending}
+            claimed_by_id: dict[str, dict[str, Any]] = {}
+            for job in state["jobs"]:
+                job_id = job.get("id")
+                if job_id in target_ids:
+                    job["state"] = "running"
+                    job["started_at"] = now
+                    job["error"] = ""
+                    claimed_by_id[str(job_id)] = dict(job)
+            claimed = [claimed_by_id[str(job["id"])] for job in pending if str(job["id"]) in claimed_by_id]
         elif worker_lock_fileno is not None:
             try:
                 fcntl.flock(worker_lock_fileno, fcntl.LOCK_UN)
@@ -320,6 +398,93 @@ def _execute_trash_job(job: dict[str, Any], *, base_dir: str = BASE_DIR) -> dict
     }
 
 
+def _execute_trash_batch(jobs: list[dict[str, Any]], *, base_dir: str = BASE_DIR) -> dict[str, dict[str, Any]]:
+    """Execute all pending trash jobs as a single batch with one summary notification."""
+    import maintenance_core as core
+
+    if not jobs:
+        return {}
+    if len(jobs) == 1 and not hasattr(core, "batch_delete_apps"):
+        return {str(jobs[0]["id"]): _execute_trash_job(jobs[0], base_dir=base_dir)}
+
+    config = load_config(base_dir)
+    app_paths = [os.path.abspath(os.path.expanduser(str(job.get("app_path") or ""))) for job in jobs]
+    try:
+        results = core.batch_delete_apps(app_paths, config, base_dir=base_dir)
+    except Exception as error:
+        core.log(f"Batch Trash action failed for {len(jobs)} app(s): {error}")
+        core.notify_user(
+            "Idle Maintenance",
+            f"Could not process batch Trash for {len(jobs)} app(s). See IdleMaintenance.log.",
+        )
+        return {
+            str(job["id"]): {
+                "state": "failed",
+                "error": str(error),
+                "result": {"outcome": "exception"},
+            }
+            for job in jobs
+        }
+
+    outcomes_by_id: dict[str, dict[str, Any]] = {}
+    trashed_names: list[str] = []
+    trashed_restore_cmd = ""
+    missing_names: list[str] = []
+    failed_names: list[str] = []
+
+    for job, res in zip(jobs, results):
+        job_id = str(job["id"])
+        app_name = os.path.basename(str(res.get("app_path") or job.get("app_path") or "")) or "application"
+        action = str(res.get("action") or "")
+        if res.get("ok"):
+            if action == "missing-app":
+                missing_names.append(app_name)
+                outcomes_by_id[job_id] = {
+                    "state": "completed",
+                    "result": {"outcome": "missing-app"},
+                }
+            else:
+                trashed_names.append(app_name)
+                trashed_restore_cmd = str(res.get("restore_command") or "")
+                outcomes_by_id[job_id] = {
+                    "state": "completed",
+                    "result": {
+                        "outcome": action or "trashed",
+                        "trash_path": str(res.get("trash_path") or ""),
+                        "restore_command": trashed_restore_cmd,
+                        "restore_source": res.get("restore_source") or {},
+                    },
+                }
+        else:
+            failed_names.append(app_name)
+            outcomes_by_id[job_id] = {
+                "state": "failed",
+                "error": str(res.get("error") or "destructive action was refused or failed"),
+                "result": {
+                    "outcome": action or "delete-failed",
+                    "restore_source": res.get("restore_source") or {},
+                },
+            }
+
+    parts: list[str] = []
+    if len(trashed_names) == 1 and not failed_names and not missing_names:
+        restore_note = f" Restore with: {trashed_restore_cmd}" if trashed_restore_cmd else ""
+        parts.append(f"Moved {trashed_names[0]} to Trash.{restore_note}")
+    elif trashed_names:
+        shown = ", ".join(trashed_names[:4])
+        extra = f" (+{len(trashed_names) - 4} more)" if len(trashed_names) > 4 else ""
+        parts.append(f"Moved {len(trashed_names)} app(s) to Trash: {shown}{extra}.")
+    if missing_names:
+        parts.append(f"Skipped {len(missing_names)} already-removed app(s).")
+    if failed_names:
+        shown = ", ".join(failed_names[:3])
+        parts.append(f"Could not trash {len(failed_names)} app(s): {shown}. See IdleMaintenance.log.")
+    if parts:
+        core.notify_user("Idle Maintenance", " ".join(parts))
+
+    return outcomes_by_id
+
+
 def run_worker(
     *,
     state_path: str = STATE_PATH,
@@ -354,29 +519,63 @@ def run_worker(
             lock_path=state_lock_path,
             now=float(now_fn()),
         )
-        executor = execute or (lambda job: _execute_trash_job(job, base_dir=base_dir))
-        while True:
-            claimed = _claim_next_job(
-                state_path=state_path,
-                lock_path=state_lock_path,
-                now=float(now_fn()),
-                worker_lock_fileno=worker_lock.fileno(),
-            )
-            if claimed is None:
-                break
-            try:
-                outcome = executor(claimed)
-            except Exception as error:
-                outcome = {"state": "failed", "error": str(error), "result": {"outcome": "exception"}}
-            if not isinstance(outcome, dict):
-                outcome = {"state": "failed", "error": "worker returned an invalid result", "result": {}}
-            _finish_job(
-                str(claimed["id"]),
-                outcome,
-                state_path=state_path,
-                lock_path=state_lock_path,
-                now=float(now_fn()),
-            )
+        if execute is not None:
+            while True:
+                claimed = _claim_next_job(
+                    state_path=state_path,
+                    lock_path=state_lock_path,
+                    now=float(now_fn()),
+                    worker_lock_fileno=worker_lock.fileno(),
+                )
+                if claimed is None:
+                    break
+                try:
+                    outcome = execute(claimed)
+                except Exception as error:
+                    outcome = {"state": "failed", "error": str(error), "result": {"outcome": "exception"}}
+                if not isinstance(outcome, dict):
+                    outcome = {"state": "failed", "error": "worker returned an invalid result", "result": {}}
+                _finish_job(
+                    str(claimed["id"]),
+                    outcome,
+                    state_path=state_path,
+                    lock_path=state_lock_path,
+                    now=float(now_fn()),
+                )
+        else:
+            while True:
+                batch = _claim_pending_batch(
+                    state_path=state_path,
+                    lock_path=state_lock_path,
+                    now=float(now_fn()),
+                    worker_lock_fileno=worker_lock.fileno(),
+                )
+                if not batch:
+                    break
+                try:
+                    outcomes_by_id = _execute_trash_batch(batch, base_dir=base_dir)
+                except Exception as error:
+                    outcomes_by_id = {
+                        str(job["id"]): {
+                            "state": "failed",
+                            "error": str(error),
+                            "result": {"outcome": "exception"},
+                        }
+                        for job in batch
+                    }
+                finished_at = float(now_fn())
+                for job in batch:
+                    job_id = str(job["id"])
+                    outcome = outcomes_by_id.get(job_id)
+                    if not isinstance(outcome, dict):
+                        outcome = {"state": "failed", "error": "worker returned an invalid result", "result": {}}
+                    _finish_job(
+                        job_id,
+                        outcome,
+                        state_path=state_path,
+                        lock_path=state_lock_path,
+                        now=finished_at,
+                    )
         try:
             fcntl.flock(worker_lock.fileno(), fcntl.LOCK_UN)
         except OSError:

@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterator
 import activity_intelligence as _activity_intelligence
 import app_actions as _app_actions
 import app_leftovers
+import idle_gate as _idle_gate
 import maintenance_core as _core
 import process_review as _process_review
 import recommendations
@@ -20,6 +21,8 @@ from process_review import install as _install
 from prompt_session import close_review_session
 from review_ui import install as _install_review_ui
 from shortcut_review import render_result, run_shortcut_review
+
+EXIT_DEFERRED_NOT_IDLE = 75
 
 _install(_core)
 _install_review_ui(_core, _process_review)
@@ -55,19 +58,27 @@ def _persist_app_state(current_queue: list[dict[str, Any]], whitelist: dict[str,
     _core.save_json(_core.WHITELIST_PATH, whitelist)
 
 
-def _leftover_review_detail(app_path: str, config: dict[str, Any]) -> str:
+def _leftover_review_summary(app_path: str, config: dict[str, Any]) -> tuple[str, str]:
+    """Return (short_summary, full_detail) for configured leftover quarantine."""
     if not app_leftovers.quarantine_enabled(config):
-        return ""
+        return "", ""
     try:
         metadata = _core.app_metadata(app_path)
         leftovers = app_leftovers.discover_leftovers(app_path, metadata, config)
     except Exception as error:
         _core.log(f"Could not inspect app config leftovers for {app_path}: {error}")
-        return "Config quarantine is enabled, but paths could not be inspected; no config will be moved."
+        msg = "Config quarantine is enabled, but paths could not be inspected; no config will be moved."
+        return "Leftovers: inspection failed", msg
     details = app_leftovers.describe_leftovers(leftovers)
     if not details:
-        return "Config quarantine is enabled, but no eligible config paths were found."
-    return f"Config quarantine is enabled. {app_leftovers.summarize_leftovers(leftovers)}\n{details}"
+        return "", "Config quarantine is enabled, but no eligible config paths were found."
+    summary = app_leftovers.summarize_leftovers(leftovers)
+    return summary, f"Config quarantine is enabled. {summary}\n{details}"
+
+
+def _leftover_review_detail(app_path: str, config: dict[str, Any]) -> str:
+    _, detail = _leftover_review_summary(app_path, config)
+    return detail
 
 
 def _remove_app(current_queue: list[dict[str, Any]], app_path: str) -> list[dict[str, Any]]:
@@ -84,6 +95,7 @@ def _handle_app_action(
     now_fn: Callable[[], float] = time.time,
     enqueue_fn: Callable[..., dict[str, Any]] | None = None,
     launch_fn: Callable[..., bool] | None = None,
+    launch_worker_now: bool = True,
     open_runner: Callable[..., Any] = subprocess.run,
 ) -> tuple[list[dict[str, Any]], bool, int]:
     """Apply one app decision, persisting it before the caller advances."""
@@ -109,7 +121,7 @@ def _handle_app_action(
 
         current_queue = _remove_app(current_queue, app_path)
         _persist_app_state(current_queue, whitelist)
-        if not launch(base_dir=_core.BASE_DIR):
+        if launch_worker_now and not launch(base_dir=_core.BASE_DIR):
             _core.log(
                 f"Trash action for {app_path} is durable, but the background worker could not start; "
                 "it will resume on a later maintenance run."
@@ -136,8 +148,94 @@ def _handle_app_action(
     return current_queue, True, 1
 
 
-def _run_app_review() -> bool:
-    """Run the app review stage while destructive work continues in a detached worker."""
+def _apply_batch_app_decisions(
+    decisions: dict[str, str],
+    current_queue: list[dict[str, Any]],
+    whitelist: dict[str, Any],
+    *,
+    now_fn: Callable[[], float] = time.time,
+    enqueue_batch_fn: Callable[..., list[dict[str, Any]]] | None = None,
+    launch_fn: Callable[..., bool] | None = None,
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Apply all KEEP/SNOOZE choices and enqueue DELETE choices as a single end-of-review batch."""
+    now_ts = int(now_fn())
+    pending_deletes: list[str] = []
+    processed = 0
+
+    for app_path, raw_action in decisions.items():
+        action = str(raw_action or "").upper()
+        if action in {"KEEP", "WHITELIST"}:
+            _core.record_keep(whitelist, app_path)
+            current_queue = _remove_app(current_queue, app_path)
+            processed += 1
+        elif action == "SNOOZE":
+            for entry in current_queue:
+                if entry.get("path") == app_path:
+                    entry["last_prompted"] = now_ts
+            processed += 1
+        elif action == "DELETE":
+            pending_deletes.append(app_path)
+
+    if pending_deletes:
+        enqueue_batch = enqueue_batch_fn or _app_actions.enqueue_trash_batch
+        launch = launch_fn or _app_actions.launch_worker
+        try:
+            enqueue_batch(pending_deletes)
+        except Exception as error:
+            _core.log(f"Failed to queue batch Trash action for {len(pending_deletes)} app(s): {error}")
+            _core.notify_user(
+                "Idle Maintenance",
+                f"Could not queue {len(pending_deletes)} app(s) for Trash. See IdleMaintenance.log.",
+            )
+            _persist_app_state(current_queue, whitelist)
+            return current_queue, processed, []
+        delete_set = set(pending_deletes)
+        current_queue = [entry for entry in current_queue if entry.get("path") not in delete_set]
+        processed += len(pending_deletes)
+        _persist_app_state(current_queue, whitelist)
+        if not launch(base_dir=_core.BASE_DIR):
+            _core.log(
+                f"Batch Trash for {len(pending_deletes)} app(s) is durable, but the background worker "
+                "could not start; it will resume on a later maintenance run."
+            )
+            _core.notify_user(
+                "Idle Maintenance",
+                f"Queued {len(pending_deletes)} app(s) for Trash; background processing will resume later.",
+            )
+        return current_queue, processed, pending_deletes
+
+    _persist_app_state(current_queue, whitelist)
+    return current_queue, processed, []
+
+
+def _short_app_summary(last_used_str: str, restore_source: dict[str, Any], allow_unknown: bool) -> str:
+    value = (last_used_str or "Unknown").strip()
+    if value == "Unknown":
+        age_part = "Last used: unknown"
+    else:
+        date_text = value[:10]
+        try:
+            used_at = time.mktime(time.strptime(date_text, "%Y-%m-%d"))
+            days_ago = max(0, int((time.time() - used_at) / 86400))
+            age_part = f"Unused {days_ago}d ({date_text})"
+        except ValueError:
+            age_part = f"Last used: {value}"
+
+    source = str(restore_source.get("source") or "unknown")
+    if source == "unknown":
+        restore_part = "Restore: unknown" if allow_unknown else "Restore: unknown (delete disabled)"
+    else:
+        restore_part = f"Restore: {restore_source.get('restore_command') or source}"
+    return f"{age_part} • {restore_part}"
+
+
+def _run_app_review(
+    *,
+    automatic: bool = False,
+    idle_checker: Callable[[dict[str, Any]], tuple[bool, str, dict[str, Any]]] | None = None,
+    deferred_out: list[str] | None = None,
+) -> bool:
+    """Run the app review stage while destructive work runs as a single batch at the end."""
     _core.ensure_interactive_qos()
     with _interactive_lock() as acquired:
         if not acquired:
@@ -152,8 +250,14 @@ def _run_app_review() -> bool:
         max_entries = int(config.get("max_entries_per_idle_return", config.get("max_prompts", _core.DEFAULT_MAX_PROMPTS)))
         max_entries = max(0, max_entries)
 
-        # Complete bounded discovery before opening the persistent review helper.
-        # The same snapshot supplies process-stage pending counts and app reviews.
+        def _check_still_idle() -> tuple[bool, str]:
+            checker = idle_checker or (
+                lambda cfg: _idle_gate.is_actually_idle(cfg, base_dir=_core.BASE_DIR)
+            )
+            eligible, reason, _state = checker(config)
+            return eligible, reason
+
+        # Complete bounded discovery before opening any review window.
         auditor_path = os.path.join(_core.BASE_DIR, "app_auditor.py")
         with _core.track_slowdown("maintenance_interactive", "app_auditor.py", threshold=3.0):
             try:
@@ -178,12 +282,27 @@ def _run_app_review() -> bool:
             if (line.split("|", 1)[0] if "|" in line else line) not in active_action_paths
         ]
 
+        process_deferred: list[str] = []
         with _core.track_slowdown("maintenance_interactive", "run_process_audit", threshold=5.0):
-            process_ok, process_prompts = _core.run_process_audit(
-                config,
-                prompt_budget=max_entries,
-                planned_app_output=stale_output,
-            )
+            if automatic:
+                process_ok, process_prompts = _core.run_process_audit(
+                    config,
+                    prompt_budget=max_entries,
+                    planned_app_output=stale_output,
+                    idle_gate_check=_check_still_idle,
+                    deferred_out=process_deferred,
+                )
+            else:
+                process_ok, process_prompts = _core.run_process_audit(
+                    config,
+                    prompt_budget=max_entries,
+                    planned_app_output=stale_output,
+                )
+        if process_deferred:
+            if deferred_out is not None:
+                deferred_out.extend(process_deferred)
+            _core.log(f"Deferring automatic review after process audit: {process_deferred[0]}")
+            return False
         if not process_ok:
             # Closing the process review ends this stage cleanly without showing post-review shortcuts.
             return False
@@ -224,24 +343,47 @@ def _run_app_review() -> bool:
                 queue.append({"path": app, "last_prompted": 0})
 
         queue.sort(key=lambda item: item.get("last_prompted", 0))
-        processed = 0
         current_queue = [dict(item) for item in queue]
 
-        def _build_detail(queue_item):
+        eligible_items: list[dict[str, Any]] = []
+        for item in queue:
+            if len(eligible_items) >= max_prompts:
+                break
+            if _core.queue_item_is_snoozed(item, app_snooze_hours):
+                continue
+            eligible_items.append(item)
+
+        if not eligible_items:
+            _persist_app_state(current_queue, whitelist)
+            return True
+
+        # Re-check actual idle state right before presenting the popup so a 1-2 minute
+        # process audit never interrupts the user after they resumed working.
+        if automatic:
+            still_idle, idle_reason = _check_still_idle()
+            if not still_idle:
+                if deferred_out is not None:
+                    deferred_out.append(idle_reason)
+                _core.log(f"Deferring automatic app review right before popup: {idle_reason}")
+                return False
+
+        cleanup, _ = _core.app_cleanup_config(config)
+        allow_unknown_restore = bool(cleanup.get("allow_unknown_restore_source", False))
+
+        def _build_item_context(queue_item: dict[str, Any]) -> dict[str, Any]:
             app_path = str(queue_item["path"])
-            detail_text = _core.app_usage_detail(
-                stale_dates.get(app_path, "Unknown"), stale_days_limit
-            )
+            last_used_raw = stale_dates.get(app_path, "Unknown")
+            detail_text = _core.app_usage_detail(last_used_raw, stale_days_limit)
             restore_source = _core.get_restore_source(config, app_path)
-            cleanup, _ = _core.app_cleanup_config(config)
-            allow_unknown_restore = bool(cleanup.get("allow_unknown_restore_source", False))
+            delete_enabled = True
             if restore_source.get("source") == "unknown" and not allow_unknown_restore:
                 detail_text += " • Restore: unknown; delete disabled"
+                delete_enabled = False
             elif restore_source.get("source") == "unknown":
                 detail_text += " • Restore: unknown"
             else:
                 detail_text += f" • Restore: {restore_source.get('restore_command', restore_source.get('source'))}"
-            leftover_detail = _leftover_review_detail(app_path, config)
+            leftover_summary, leftover_detail = _leftover_review_summary(app_path, config)
             if leftover_detail:
                 detail_text += "\n" + leftover_detail
             if queue_item.get("last_prompted", 0) > 0:
@@ -250,41 +392,80 @@ def _run_app_review() -> bool:
                     + time.strftime("%Y-%m-%d", time.localtime(queue_item["last_prompted"]))
                     + ")"
                 )
-            return detail_text
+            keep_days = next_keep_delay_days(config, whitelist.get(app_path))
+            return {
+                "name": os.path.basename(app_path),
+                "path": app_path,
+                "detail": detail_text,
+                "shortDetail": _short_app_summary(last_used_raw, restore_source, allow_unknown_restore),
+                "keepDays": keep_days,
+                "snoozeHours": app_snooze_hours,
+                "deleteEnabled": delete_enabled,
+                "requiresAdmin": _core.app_requires_admin_trash(app_path),
+                "leftoverSummary": leftover_summary,
+            }
 
-        prepared_details = {}
-        for item in queue:
-            if len(prepared_details) >= max_prompts:
-                break
-            if _core.queue_item_is_snoozed(item, app_snooze_hours):
-                continue
-            path_key = str(item["path"])
-            prepared_details[path_key] = _build_detail(item)
+        prepared_contexts = {str(item["path"]): _build_item_context(item) for item in eligible_items}
 
-        for item in queue:
+        use_batch_ui = (
+            hasattr(_core, "prompt_app_batch")
+            and _core.prompt_user is getattr(_core, "_DEFAULT_PROMPT_USER", None)
+        )
+        if use_batch_ui:
+            batch_payload_items = [prepared_contexts[str(item["path"])] for item in eligible_items]
+            try:
+                with _core.track_slowdown(
+                    "maintenance_interactive",
+                    f"prompt_app_batch:{len(batch_payload_items)}",
+                    threshold=30.0,
+                ) as ctx:
+                    batch_result = _core.prompt_app_batch(
+                        batch_payload_items,
+                        snooze_hours=app_snooze_hours,
+                    )
+                    ctx["details"] = (
+                        "cancelled"
+                        if batch_result.get("cancelled")
+                        else f"decisions={len(batch_result.get('decisions') or {})}"
+                    )
+                if batch_result.get("cancelled"):
+                    _persist_app_state(current_queue, whitelist)
+                    return False
+                decisions = batch_result.get("decisions") or {}
+                current_queue, _processed, _queued_deletes = _apply_batch_app_decisions(
+                    decisions,
+                    current_queue,
+                    whitelist,
+                )
+                return True
+            except Exception as error:
+                _core.log(f"Batch app review UI failed, falling back to single-item prompts: {error}")
+
+        processed = 0
+        queued_deletes = 0
+        for item in eligible_items:
             if processed >= max_prompts:
                 break
-            if _core.queue_item_is_snoozed(item, app_snooze_hours):
-                continue
 
             app_done = False
             while not app_done and processed < max_prompts:
                 app_path = str(item["path"])
-                last_used_info = prepared_details.get(app_path) or _build_detail(item)
-                keep_days = next_keep_delay_days(config, whitelist.get(app_path))
-                app_name = os.path.basename(app_path)
+                item_ctx = prepared_contexts[app_path]
+                app_name = item_ctx["name"]
                 with _core.track_slowdown("maintenance_interactive", f"prompt_user:{app_name}", threshold=15.0) as ctx:
                     action = _core.prompt_user(
                         app_path,
                         close_on_unfocus,
-                        last_used_info,
+                        item_ctx["detail"],
                         snooze_hours=app_snooze_hours,
-                        keep_days=keep_days,
+                        keep_days=item_ctx["keepDays"],
                     )
                     ctx["details"] = f"action={action}"
 
                 if action == "QUIT":
                     _persist_app_state(current_queue, whitelist)
+                    if queued_deletes > 0:
+                        _app_actions.launch_worker(base_dir=_core.BASE_DIR)
                     return False
 
                 current_queue, app_done, delta = _handle_app_action(
@@ -293,10 +474,15 @@ def _run_app_review() -> bool:
                     current_queue,
                     whitelist,
                     config,
+                    launch_worker_now=False,
                 )
+                if action == "DELETE" and app_done:
+                    queued_deletes += 1
                 processed += delta
 
         _persist_app_state(current_queue, whitelist)
+        if queued_deletes > 0:
+            _app_actions.launch_worker(base_dir=_core.BASE_DIR)
     return True
 
 
@@ -326,15 +512,25 @@ def _start_activity_intelligence() -> None:
 def main(argv: list[str] | None = None) -> Any:
     _core.ensure_interactive_qos()
     args = list(sys.argv[1:] if argv is None else argv)
+    automatic = ("--automatic" in args) or (os.environ.get("IDLE_MAINTENANCE_AUTOMATIC") == "1")
     _should_review_shortcuts = False
+    deferred_reasons: list[str] = []
     try:
         if args and args[0] == "--process-audit":
             _result = _core.main()
         else:
-            _should_review_shortcuts = _run_app_review()
-            _result = None
+            if automatic:
+                _should_review_shortcuts = _run_app_review(
+                    automatic=True,
+                    deferred_out=deferred_reasons,
+                )
+            else:
+                _should_review_shortcuts = _run_app_review()
+            _result = EXIT_DEFERRED_NOT_IDLE if deferred_reasons else None
     finally:
         close_review_session(_core.BASE_DIR)
+    if deferred_reasons:
+        return EXIT_DEFERRED_NOT_IDLE
     if _should_review_shortcuts:
         _finish_shortcut_review()
     try:

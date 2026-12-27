@@ -14,6 +14,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = APP_SUPPORT_DIR
 WATCHER_LOCK_FILE = "/tmp/idle_watcher.lock"
 APP_USAGE_WATCHER_LOCK_FILE = "/tmp/idle_maintenance_app_usage_watcher.lock"
+DEFERRED_EXIT_CODE = 75
 
 
 def get_idle_time_seconds():
@@ -118,13 +119,33 @@ def trigger_maintenance(
     *,
     command_runner=subprocess.run,
     sleep_fn=time.sleep,
+    automatic=True,
 ):
     """Finish reviews, restore focus, then open Obsidian's current-page SRS."""
     interactive_script = os.path.join(BASE_DIR, "maintenance_interactive.py")
     child_env = os.environ.copy()
     child_env.pop("IDLE_MAINTENANCE_SKIP_SHORTCUT_REVIEW", None)
+    if automatic:
+        child_env["IDLE_MAINTENANCE_AUTOMATIC"] = "1"
+    else:
+        child_env.pop("IDLE_MAINTENANCE_AUTOMATIC", None)
     with track_slowdown("idle_watcher", "maintenance_interactive.py", threshold=5.0):
-        command_runner(["/usr/bin/python3", interactive_script], check=False, env=child_env)
+        interactive_result = command_runner(
+            ["/usr/bin/python3", interactive_script],
+            check=False,
+            env=child_env,
+        )
+    if int(getattr(interactive_result, "returncode", 0) or 0) == DEFERRED_EXIT_CODE:
+        return {
+            "ok": True,
+            "deferred": True,
+            "reason": "not-idle",
+            "command": [],
+            "returncode": DEFERRED_EXIT_CODE,
+            "fallback": False,
+            "error": "",
+            "page_review": {"configured": False, "ok": True, "steps": []},
+        }
 
     config = load_config(BASE_DIR)
     focus_command = normalize_command(

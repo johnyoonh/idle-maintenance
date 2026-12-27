@@ -329,6 +329,48 @@ end run
     log(f"Admin move failed to trash {app_path}: {details}")
     return False
 
+
+def app_requires_admin_trash(app_path):
+    """Best-effort read-only check for whether trashing an app likely needs elevation."""
+    try:
+        resolved = os.path.abspath(os.path.expanduser(str(app_path)))
+        if not os.path.exists(resolved):
+            return False
+        parent = os.path.dirname(resolved) or "/"
+        if not os.access(parent, os.W_OK):
+            return True
+        if os.path.isdir(resolved) and not os.access(resolved, os.W_OK):
+            return True
+        return False
+    except OSError:
+        return False
+
+
+def trash_batch_with_admin_mv(pairs):
+    """Fallback single batched privileged move when the native Swift helper is unavailable."""
+    if not pairs:
+        return {}
+    trash_dir = os.path.expanduser("~/.Trash")
+    commands = [f"mkdir -p {shlex.quote(trash_dir)}"]
+    for app_path, dest_path in pairs:
+        commands.append(f"mv -- {shlex.quote(app_path)} {shlex.quote(dest_path)}")
+    shell_command = " && ".join(commands)
+    script = '''
+on run argv
+    set shellCommand to item 1 of argv
+    do shell script shellCommand with administrator privileges
+    return "true"
+end run
+'''
+    result = run_osascript(script, [shell_command])
+    if result.returncode != 0 or "true" not in result.stdout.lower():
+        details = (result.stderr or result.stdout).strip()
+        log(f"Batched admin move failed for {len(pairs)} app(s): {details}")
+    outcomes = {}
+    for app_path, dest_path in pairs:
+        outcomes[app_path] = (not os.path.exists(app_path)) and os.path.exists(dest_path)
+    return outcomes
+
 def prompt_user(app_path, close_on_unfocus=True, detail="", snooze_hours=720, keep_days=60):
     app_name = os.path.basename(app_path)
     swift_script = os.path.join(BASE_DIR, "prompt.swift")
@@ -1096,6 +1138,226 @@ def delete_app(app_path, config):
     run_delete_hooks(hooks.get("after_delete_app", []), ledger_entry)
     _quarantine_leftover_configs(app_path, metadata, config)
     return True
+
+
+def _unique_trash_path(app_path, reserved):
+    trash_dir = os.path.expanduser("~/.Trash")
+    base_name = os.path.basename(app_path)
+    dest_path = os.path.join(trash_dir, base_name)
+    while os.path.exists(dest_path) or dest_path in reserved:
+        dest_path = os.path.join(trash_dir, f"{base_name}_{uuid.uuid4().hex[:8]}")
+    reserved.add(dest_path)
+    return dest_path
+
+
+def batch_delete_apps(app_paths, config, *, base_dir=None, helper_runner=None):
+    """Validate policy, terminate processes, and trash a batch of apps at once.
+
+    User-owned apps are moved silently via the native Swift helper (FileManager.trashItem)
+    with zero password prompts. Only root-owned apps requiring elevation trigger a single
+    batched macOS auth prompt via the native Swift helper (never per-app from Python).
+    """
+    cleanup, hooks = app_cleanup_config(config)
+    allow_unknown = bool(cleanup.get("allow_unknown_restore_source", False))
+    delete_mode = cleanup.get("delete_mode", "trash")
+    ledger_path = cleanup.get("deletion_ledger", DELETION_LEDGER_PATH)
+    resolved_base = base_dir or BASE_DIR
+
+    ordered_paths = [os.path.abspath(os.path.expanduser(str(p))) for p in app_paths]
+    outcomes = {}
+    prepared = []
+    reserved_dests = set()
+
+    for app_path in ordered_paths:
+        app_name = os.path.basename(app_path) or "application"
+        if not app_path or app_path == os.path.sep or not app_path.endswith(".app"):
+            outcomes[app_path] = {
+                "app_path": app_path,
+                "ok": False,
+                "action": "invalid-path",
+                "trash_path": "",
+                "restore_command": "",
+                "restore_source": {},
+                "error": "invalid application path",
+            }
+            continue
+        if not os.path.exists(app_path):
+            outcomes[app_path] = {
+                "app_path": app_path,
+                "ok": True,
+                "action": "missing-app",
+                "trash_path": "",
+                "restore_command": "",
+                "restore_source": {},
+                "error": "",
+            }
+            continue
+        if delete_mode != "trash":
+            log(f"Refusing to delete {app_path}; unsupported delete_mode={delete_mode}.")
+            outcomes[app_path] = {
+                "app_path": app_path,
+                "ok": False,
+                "action": "refused",
+                "trash_path": "",
+                "restore_command": "",
+                "restore_source": {},
+                "error": f"unsupported delete_mode={delete_mode}",
+            }
+            continue
+
+        restore_source = get_restore_source(config, app_path)
+        if restore_source.get("source") == "unknown" and not allow_unknown:
+            log(f"Refusing to delete unrecoverable app {app_path}; no Brewfile or MAS restore source found.")
+            outcomes[app_path] = {
+                "app_path": app_path,
+                "ok": False,
+                "action": "refused",
+                "trash_path": "",
+                "restore_command": "",
+                "restore_source": restore_source,
+                "error": "no restore source is configured",
+            }
+            continue
+
+        metadata = app_metadata(app_path)
+        hook_payload = {
+            "action": "before_delete_app",
+            "app_path": app_path,
+            "bundle_id": metadata.get("bundle_id", ""),
+            "delete_mode": delete_mode,
+            "restore_command": restore_source.get("restore_command", ""),
+            "restore_source": restore_source,
+            "version": metadata.get("short_version") or metadata.get("version", ""),
+        }
+        if not run_delete_hooks(hooks.get("before_delete_app", []), hook_payload):
+            outcomes[app_path] = {
+                "app_path": app_path,
+                "ok": False,
+                "action": "vetoed",
+                "trash_path": "",
+                "restore_command": restore_source.get("restore_command", ""),
+                "restore_source": restore_source,
+                "error": "a before-delete hook vetoed it",
+            }
+            continue
+
+        terminate_app_processes(app_path, cleanup_config=cleanup)
+        dest_path = _unique_trash_path(app_path, reserved_dests)
+        prepared.append({
+            "app_path": app_path,
+            "dest_path": dest_path,
+            "metadata": metadata,
+            "restore_source": restore_source,
+        })
+
+    if prepared:
+        requests = [{"app_path": item["app_path"], "dest_path": item["dest_path"]} for item in prepared]
+        helper_results = None
+        if helper_runner is not None:
+            helper_results = helper_runner(resolved_base, requests)
+        else:
+            try:
+                from prompt_session import run_batch_trash
+
+                helper_results = run_batch_trash(resolved_base, requests)
+            except Exception as error:
+                log(f"Native batch-trash helper unavailable, falling back: {error}")
+                helper_results = None
+
+        trash_by_path = {}
+        if isinstance(helper_results, list) and len(helper_results) == len(prepared):
+            for entry in helper_results:
+                if isinstance(entry, dict) and entry.get("app_path"):
+                    trash_by_path[str(entry["app_path"])] = entry
+        else:
+            needs_admin = []
+            for item in prepared:
+                app_path = item["app_path"]
+                dest_path = item["dest_path"]
+                try:
+                    shutil.move(app_path, dest_path)
+                    trash_by_path[app_path] = {
+                        "app_path": app_path,
+                        "ok": True,
+                        "method": "trashed",
+                        "trash_path": dest_path,
+                        "error": "",
+                    }
+                except Exception as exc:
+                    log(
+                        f"Failed to trash {app_path} via shutil; queueing for batched privileged move: {exc}"
+                    )
+                    needs_admin.append((app_path, dest_path))
+            if needs_admin:
+                admin_results = trash_batch_with_admin_mv(needs_admin)
+                for app_path, dest_path in needs_admin:
+                    moved = bool(admin_results.get(app_path))
+                    trash_by_path[app_path] = {
+                        "app_path": app_path,
+                        "ok": moved,
+                        "method": "admin-trash",
+                        "trash_path": dest_path if moved else "",
+                        "error": "" if moved else "batched admin move failed",
+                    }
+
+        for item in prepared:
+            app_path = item["app_path"]
+            metadata = item["metadata"]
+            restore_source = item["restore_source"]
+            res = trash_by_path.get(app_path) or {}
+            ok = bool(res.get("ok"))
+            method = str(res.get("method") or "trashed")
+            trash_path = str(res.get("trash_path") or item["dest_path"])
+            error = str(res.get("error") or "")
+
+            if not ok:
+                outcomes[app_path] = {
+                    "app_path": app_path,
+                    "ok": False,
+                    "action": "delete-failed",
+                    "trash_path": "",
+                    "restore_command": restore_source.get("restore_command", ""),
+                    "restore_source": restore_source,
+                    "error": error or "could not move application to Trash",
+                }
+                continue
+
+            if method == "missing-app":
+                outcomes[app_path] = {
+                    "app_path": app_path,
+                    "ok": True,
+                    "action": "missing-app",
+                    "trash_path": "",
+                    "restore_command": restore_source.get("restore_command", ""),
+                    "restore_source": restore_source,
+                    "error": "",
+                }
+                continue
+
+            ledger_entry = {
+                "action": "admin-trash" if method == "admin-trash" else "trashed",
+                "app_path": app_path,
+                "bundle_id": metadata.get("bundle_id", ""),
+                "deleted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "restore_command": restore_source.get("restore_command", ""),
+                "restore_source": restore_source,
+                "trash_path": trash_path,
+                "version": metadata.get("short_version") or metadata.get("version", ""),
+            }
+            append_jsonl(ledger_path, ledger_entry)
+            run_delete_hooks(hooks.get("after_delete_app", []), ledger_entry)
+            _quarantine_leftover_configs(app_path, metadata, config)
+            outcomes[app_path] = {
+                "app_path": app_path,
+                "ok": True,
+                "action": ledger_entry["action"],
+                "trash_path": trash_path,
+                "restore_command": restore_source.get("restore_command", ""),
+                "restore_source": restore_source,
+                "error": "",
+            }
+
+    return [outcomes[p] for p in ordered_paths]
 
 def main():
     process_only = len(sys.argv) > 1 and sys.argv[1] == "--process-audit"

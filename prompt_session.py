@@ -209,6 +209,101 @@ def ask_review(base_dir: str, payload: dict[str, Any]) -> str:
         return legacy_prompt(base_dir, payload)
 
 
+def read_native_idle_state(
+    base_dir: str,
+    *,
+    runner=subprocess.run,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    """Read HID idle, screen-lock, display-sleep, media-assertion, and focus state natively."""
+    command = prompt_command(base_dir)
+    if not command or command[0] == "swift":
+        # Avoid paying Swift interpreter startup cost on background polling loops.
+        return None
+    try:
+        completed = runner(
+            [*command, "--idle-state"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0 or not (completed.stdout or "").strip():
+        return None
+    try:
+        parsed = json.loads(completed.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def ask_batch_app_review(
+    base_dir: str,
+    payload: dict[str, Any],
+    *,
+    runner=subprocess.run,
+) -> dict[str, Any]:
+    """Open the multi-app batch review window and return {cancelled, decisions}."""
+    _ensure_interactive_qos()
+    command = [*prompt_command(base_dir), "--batch-app-review"]
+    completed = runner(
+        command,
+        input=json.dumps(payload, separators=(",", ":")),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or f"prompt exited {completed.returncode}").strip()
+        raise RuntimeError(detail.splitlines()[-1][:500] if detail else "batch app review failed")
+    output = (completed.stdout or "").strip()
+    if not output:
+        return {"cancelled": True, "decisions": {}}
+    parsed = json.loads(output.splitlines()[-1])
+    if not isinstance(parsed, dict):
+        return {"cancelled": True, "decisions": {}}
+    decisions = parsed.get("decisions")
+    return {
+        "cancelled": bool(parsed.get("cancelled", False)),
+        "decisions": dict(decisions) if isinstance(decisions, dict) else {},
+    }
+
+
+def run_batch_trash(
+    base_dir: str,
+    items: list[dict[str, str]],
+    *,
+    runner=subprocess.run,
+    timeout: float = 180.0,
+) -> list[dict[str, Any]] | None:
+    """Trash apps via the native Swift helper (unprivileged first, single batched auth if needed)."""
+    if not items:
+        return []
+    _ensure_interactive_qos()
+    command = [*prompt_command(base_dir), "--batch-trash"]
+    try:
+        completed = runner(
+            command,
+            input=json.dumps(items, separators=(",", ":")),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0 or not (completed.stdout or "").strip():
+        return None
+    try:
+        parsed = json.loads(completed.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    results = parsed.get("results") if isinstance(parsed, dict) else None
+    return results if isinstance(results, list) else None
+
+
 def close_review_session(base_dir: str | None = None) -> None:
     if base_dir is not None:
         key = os.path.abspath(base_dir)

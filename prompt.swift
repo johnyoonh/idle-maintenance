@@ -1,6 +1,9 @@
 #!/usr/bin/env swift
 import AppKit
+import CoreGraphics
 import Foundation
+import IOKit
+import IOKit.pwr_mgt
 
 struct PromptAction {
     let title: String
@@ -565,12 +568,865 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+struct IdleStateSnapshot: Encodable {
+    let idle_seconds: Double
+    let screen_locked: Bool
+    let display_asleep: Bool
+    let on_console: Bool
+    let prevent_display_sleep: Bool
+    let display_sleep_blockers: [String]
+    let frontmost_app: String
+    let frontmost_fullscreen: Bool
+}
+
+struct BatchTrashRequestItem: Decodable {
+    let app_path: String
+    let dest_path: String?
+}
+
+struct BatchTrashResultItem: Encodable {
+    let app_path: String
+    let ok: Bool
+    let method: String
+    let trash_path: String
+    let error: String
+}
+
+struct BatchTrashResponse: Encodable {
+    let results: [BatchTrashResultItem]
+}
+
+struct BatchReviewItem: Decodable {
+    let name: String
+    let path: String
+    let detail: String?
+    let shortDetail: String?
+    let keepDays: Double?
+    let snoozeHours: Double?
+    let deleteEnabled: Bool?
+    let requiresAdmin: Bool?
+    let leftoverSummary: String?
+}
+
+struct BatchReviewPayload: Decodable {
+    let title: String?
+    let snoozeHours: Double?
+    let items: [BatchReviewItem]
+}
+
+struct BatchReviewResponse: Encodable {
+    let cancelled: Bool
+    let decisions: [String: String]
+}
+
+func emitJSON<T: Encodable>(_ value: T) {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    guard let data = try? encoder.encode(value) else { return }
+    FileHandle.standardOutput.write(data)
+    if let newline = "\n".data(using: .utf8) {
+        FileHandle.standardOutput.write(newline)
+    }
+    fflush(stdout)
+}
+
+func readBoolValue(_ raw: Any?, defaultValue: Bool) -> Bool {
+    if let value = raw as? Bool { return value }
+    if let value = raw as? NSNumber { return value.intValue != 0 }
+    if let value = raw as? Int { return value != 0 }
+    return defaultValue
+}
+
+func detectDisplaySleepBlockers() -> (preventDisplaySleep: Bool, blockers: [String]) {
+    let ignoredKeepAwake: Set<String> = [
+        "caffeinate",
+        "amphetamine",
+        "keepingyouawake",
+        "caffeine",
+        "powerd",
+    ]
+    var unmanagedByProc: Unmanaged<CFDictionary>?
+    let byProcResult = IOPMCopyAssertionsByProcess(&unmanagedByProc)
+    if byProcResult == kIOReturnSuccess,
+       let raw = unmanagedByProc?.takeRetainedValue() as? [NSNumber: [[String: Any]]] {
+        var blockers: [String] = []
+        var seen: Set<String> = []
+        for (_, items) in raw {
+            for item in items {
+                let assertType = (item["AssertType"] as? String) ?? ""
+                if assertType != "PreventUserIdleDisplaySleep" && assertType != "NoDisplaySleepAssertion" {
+                    continue
+                }
+                let procName = ((item["Process Name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = procName.isEmpty ? ((item["AssertName"] as? String) ?? "unknown") : procName
+                let key = label.lowercased()
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    blockers.append(label)
+                }
+            }
+        }
+        let nonIgnored = blockers.filter { !ignoredKeepAwake.contains($0.lowercased()) }
+        return (!nonIgnored.isEmpty, blockers.sorted())
+    }
+    var unmanagedStatus: Unmanaged<CFDictionary>?
+    let result = IOPMCopyAssertionsStatus(&unmanagedStatus)
+    guard result == kIOReturnSuccess,
+          let status = unmanagedStatus?.takeRetainedValue() as? [String: Any] else {
+        return (false, [])
+    }
+    for key in ["PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion"] {
+        if let count = status[key] as? NSNumber, count.intValue > 0 {
+            return (true, ["system"])
+        }
+    }
+    return (false, [])
+}
+
+func activeCGDisplayBounds() -> [CGRect] {
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+        return []
+    }
+    var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetActiveDisplayList(count, &displays, &count) == .success else {
+        return []
+    }
+    return displays.prefix(Int(count)).map { CGDisplayBounds($0) }
+}
+
+func detectFrontmostFullscreen(frontmostPid: pid_t, frontmostBundleId: String) -> Bool {
+    guard frontmostPid > 0 else { return false }
+    let ignoredBundles: Set<String> = [
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.notificationcenterui",
+    ]
+    if ignoredBundles.contains(frontmostBundleId.lowercased()) {
+        return false
+    }
+    let displayBounds = activeCGDisplayBounds()
+    guard !displayBounds.isEmpty else { return false }
+    guard let windowList = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements],
+        kCGNullWindowID
+    ) as? [[String: Any]] else {
+        return false
+    }
+    let tolerance: CGFloat = 2.0
+    for info in windowList {
+        guard let ownerPid = info[kCGWindowOwnerPID as String] as? NSNumber,
+              ownerPid.int32Value == frontmostPid else {
+            continue
+        }
+        let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer != 0 { continue }
+        guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+            continue
+        }
+        for display in displayBounds {
+            guard display.width > 0, display.height > 0 else { continue }
+            let matchesOrigin = abs(bounds.origin.x - display.origin.x) <= tolerance
+                && abs(bounds.origin.y - display.origin.y) <= tolerance
+            let matchesSize = abs(bounds.width - display.width) <= tolerance
+                && abs(bounds.height - display.height) <= tolerance
+            if matchesOrigin && matchesSize {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func runIdleStateCommand() -> Never {
+    let anyEvent = CGEventType(rawValue: ~0)!
+    let idleSeconds = max(0.0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent))
+    let displayAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    let sessionDict = (CGSessionCopyCurrentDictionary() as? [String: Any]) ?? [:]
+    let screenLocked = readBoolValue(sessionDict["CGSSessionScreenIsLocked"], defaultValue: false)
+    let onConsole = readBoolValue(sessionDict["kCGSSessionOnConsoleKey"], defaultValue: true)
+    let displaySleep = detectDisplaySleepBlockers()
+    let frontApp = NSWorkspace.shared.frontmostApplication
+    let frontName = frontApp?.localizedName ?? frontApp?.bundleIdentifier ?? ""
+    let frontBundleId = frontApp?.bundleIdentifier ?? ""
+    let frontPid = frontApp?.processIdentifier ?? 0
+    let frontFullscreen = detectFrontmostFullscreen(frontmostPid: frontPid, frontmostBundleId: frontBundleId)
+
+    let snapshot = IdleStateSnapshot(
+        idle_seconds: idleSeconds,
+        screen_locked: screenLocked,
+        display_asleep: displayAsleep,
+        on_console: onConsole,
+        prevent_display_sleep: displaySleep.preventDisplaySleep,
+        display_sleep_blockers: displaySleep.blockers,
+        frontmost_app: frontName,
+        frontmost_fullscreen: frontFullscreen
+    )
+    emitJSON(snapshot)
+    Foundation.exit(0)
+}
+
+func shellSingleQuote(_ value: String) -> String {
+    return "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+}
+
+func appleScriptStringLiteral(_ value: String) -> String {
+    let escaped = value
+        .replacingOccurrences(of: "\\", with: "\\\\")
+        .replacingOccurrences(of: "\"", with: "\\\"")
+    return "\"\(escaped)\""
+}
+
+func uniqueTrashDestination(for appPath: String, requestedDest: String?) -> String {
+    let fm = FileManager.default
+    let trashDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path
+    let baseName = URL(fileURLWithPath: appPath).lastPathComponent
+    var candidate = (requestedDest?.isEmpty == false)
+        ? requestedDest!
+        : (trashDir as NSString).appendingPathComponent(baseName)
+    if fm.fileExists(atPath: candidate) {
+        let suffix = UUID().uuidString.prefix(8).lowercased()
+        candidate = (trashDir as NSString).appendingPathComponent("\(baseName)_\(suffix)")
+    }
+    return candidate
+}
+
+func runBatchTrashCommand() -> Never {
+    let inputData = FileHandle.standardInput.readDataToEndOfFile()
+    guard let requests = try? JSONDecoder().decode([BatchTrashRequestItem].self, from: inputData) else {
+        emitJSON(BatchTrashResponse(results: []))
+        Foundation.exit(1)
+    }
+
+    let fm = FileManager.default
+    var resultsByPath: [String: BatchTrashResultItem] = [:]
+    var needsAdmin: [(appPath: String, destPath: String)] = []
+
+    for item in requests {
+        let appPath = item.app_path
+        if !fm.fileExists(atPath: appPath) {
+            resultsByPath[appPath] = BatchTrashResultItem(
+                app_path: appPath,
+                ok: true,
+                method: "missing-app",
+                trash_path: "",
+                error: ""
+            )
+            continue
+        }
+        var resultingURL: NSURL?
+        do {
+            try fm.trashItem(at: URL(fileURLWithPath: appPath), resultingItemURL: &resultingURL)
+            resultsByPath[appPath] = BatchTrashResultItem(
+                app_path: appPath,
+                ok: true,
+                method: "trashed",
+                trash_path: resultingURL?.path ?? uniqueTrashDestination(for: appPath, requestedDest: item.dest_path),
+                error: ""
+            )
+        } catch {
+            let destPath = uniqueTrashDestination(for: appPath, requestedDest: item.dest_path)
+            needsAdmin.append((appPath: appPath, destPath: destPath))
+        }
+    }
+
+    if !needsAdmin.isEmpty {
+        let trashDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path
+        var commands: [String] = ["mkdir -p \(shellSingleQuote(trashDir))"]
+        for pair in needsAdmin {
+            commands.append("mv -- \(shellSingleQuote(pair.appPath)) \(shellSingleQuote(pair.destPath))")
+        }
+        let shellCmd = commands.joined(separator: " && ")
+        let scriptSource = "do shell script \(appleScriptStringLiteral(shellCmd)) with administrator privileges"
+        var scriptError: NSDictionary?
+        let appleScript = NSAppleScript(source: scriptSource)
+        _ = appleScript?.executeAndReturnError(&scriptError)
+        let errorMessage = (scriptError?[NSAppleScript.errorMessage] as? String) ?? ""
+
+        for pair in needsAdmin {
+            let moved = !fm.fileExists(atPath: pair.appPath) && fm.fileExists(atPath: pair.destPath)
+            if moved {
+                resultsByPath[pair.appPath] = BatchTrashResultItem(
+                    app_path: pair.appPath,
+                    ok: true,
+                    method: "admin-trash",
+                    trash_path: pair.destPath,
+                    error: ""
+                )
+            } else {
+                resultsByPath[pair.appPath] = BatchTrashResultItem(
+                    app_path: pair.appPath,
+                    ok: false,
+                    method: "admin-trash",
+                    trash_path: "",
+                    error: errorMessage.isEmpty ? "privileged move did not complete" : errorMessage
+                )
+            }
+        }
+    }
+
+    let orderedResults = requests.map { item in
+        resultsByPath[item.app_path] ?? BatchTrashResultItem(
+            app_path: item.app_path,
+            ok: false,
+            method: "unknown",
+            trash_path: "",
+            error: "unprocessed"
+        )
+    }
+    emitJSON(BatchTrashResponse(results: orderedResults))
+    Foundation.exit(0)
+}
+
+final class BatchAppRowView: NSView {
+    let rowIndex: Int
+    let item: BatchReviewItem
+    var onSelectRow: ((Int) -> Void)?
+    var onDecisionChanged: ((Int, String?) -> Void)?
+    var onOpenApp: ((Int) -> Void)?
+
+    private let selectionBg = NSBox()
+    private let segmented = NSSegmentedControl()
+    private let statePill = NSTextField(labelWithString: "")
+    private var currentDecision: String?
+
+    init(frame: NSRect, index: Int, item: BatchReviewItem) {
+        self.rowIndex = index
+        self.item = item
+        super.init(frame: frame)
+        setupView()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupView() {
+        wantsLayer = true
+        selectionBg.boxType = .custom
+        selectionBg.cornerRadius = 8
+        selectionBg.borderWidth = 1
+        selectionBg.borderColor = .clear
+        selectionBg.fillColor = .clear
+        selectionBg.frame = bounds.insetBy(dx: 4, dy: 3)
+        selectionBg.autoresizingMask = [.width, .height]
+        addSubview(selectionBg)
+
+        let icon = FileManager.default.fileExists(atPath: item.path)
+            ? NSWorkspace.shared.icon(forFile: item.path)
+            : (NSImage(named: NSImage.applicationIconName) ?? NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app"))
+        icon.size = NSSize(width: 36, height: 36)
+        let imageView = NSImageView(frame: NSRect(x: 14, y: 18, width: 36, height: 36))
+        imageView.image = icon
+        addSubview(imageView)
+
+        let deleteEnabled = item.deleteEnabled ?? true
+        let requiresAdmin = item.requiresAdmin ?? false
+
+        var titleText = item.name
+        if requiresAdmin && deleteEnabled {
+            titleText += "  [Auth]"
+        } else if !deleteEnabled {
+            titleText += "  [Delete disabled]"
+        }
+        let nameLabel = NSTextField(labelWithString: titleText)
+        nameLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.frame = NSRect(x: 60, y: 40, width: 340, height: 20)
+        nameLabel.autoresizingMask = [.width]
+        addSubview(nameLabel)
+
+        let subtitleText = (item.shortDetail?.isEmpty == false ? item.shortDetail! : (item.detail ?? item.path))
+        let detailLabel = NSTextField(labelWithString: subtitleText)
+        detailLabel.font = .systemFont(ofSize: 11)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.frame = NSRect(x: 60, y: 20, width: 350, height: 17)
+        detailLabel.autoresizingMask = [.width]
+        addSubview(detailLabel)
+
+        let leftoverText = item.leftoverSummary ?? ""
+        if !leftoverText.isEmpty {
+            let leftoverLabel = NSTextField(labelWithString: leftoverText)
+            leftoverLabel.font = .systemFont(ofSize: 10)
+            leftoverLabel.textColor = .tertiaryLabelColor
+            leftoverLabel.lineBreakMode = .byTruncatingTail
+            leftoverLabel.frame = NSRect(x: 60, y: 6, width: 350, height: 14)
+            leftoverLabel.autoresizingMask = [.width]
+            addSubview(leftoverLabel)
+        } else {
+            let pathLabel = NSTextField(labelWithString: item.path)
+            pathLabel.font = .systemFont(ofSize: 10)
+            pathLabel.textColor = .tertiaryLabelColor
+            pathLabel.lineBreakMode = .byTruncatingMiddle
+            pathLabel.frame = NSRect(x: 60, y: 6, width: 350, height: 14)
+            pathLabel.autoresizingMask = [.width]
+            addSubview(pathLabel)
+        }
+
+        let tooltipLines = [item.path, item.detail ?? "", leftoverText].filter { !$0.isEmpty }
+        self.toolTip = tooltipLines.joined(separator: "\n")
+
+        let openBtn = NSButton(title: "Open", target: self, action: #selector(onOpenClicked))
+        openBtn.bezelStyle = .rounded
+        openBtn.controlSize = .small
+        openBtn.frame = NSRect(x: bounds.width - 310, y: 24, width: 52, height: 24)
+        openBtn.autoresizingMask = [.minXMargin]
+        addSubview(openBtn)
+
+        let keepDaysVal = Int((item.keepDays ?? 60).rounded())
+        segmented.segmentCount = 3
+        segmented.trackingMode = .selectOne
+        segmented.setLabel("K Keep (\(keepDaysVal)d)", forSegment: 0)
+        segmented.setLabel("S Snooze", forSegment: 1)
+        segmented.setLabel("T Trash", forSegment: 2)
+        segmented.setEnabled(deleteEnabled, forSegment: 2)
+        segmented.setWidth(92, forSegment: 0)
+        segmented.setWidth(74, forSegment: 1)
+        segmented.setWidth(70, forSegment: 2)
+        segmented.target = self
+        segmented.action = #selector(onSegmentChanged)
+        segmented.frame = NSRect(x: bounds.width - 252, y: 22, width: 242, height: 28)
+        segmented.autoresizingMask = [.minXMargin]
+        addSubview(segmented)
+
+        statePill.font = .systemFont(ofSize: 10, weight: .semibold)
+        statePill.alignment = .right
+        statePill.frame = NSRect(x: bounds.width - 252, y: 5, width: 238, height: 14)
+        statePill.autoresizingMask = [.minXMargin]
+        addSubview(statePill)
+    }
+
+    func setSelected(_ selected: Bool) {
+        if selected {
+            selectionBg.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.12)
+            selectionBg.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.55)
+        } else {
+            selectionBg.fillColor = .clear
+            selectionBg.borderColor = NSColor.separatorColor.withAlphaComponent(0.25)
+        }
+    }
+
+    func setDecision(_ decision: String?) {
+        currentDecision = decision
+        switch decision {
+        case "KEEP":
+            segmented.selectedSegment = 0
+            statePill.stringValue = "Will Keep"
+            statePill.textColor = .systemGreen
+        case "SNOOZE":
+            segmented.selectedSegment = 1
+            statePill.stringValue = "Will Snooze"
+            statePill.textColor = .systemBlue
+        case "DELETE":
+            segmented.selectedSegment = 2
+            statePill.stringValue = (item.requiresAdmin ?? false) ? "Will Trash (batch auth)" : "Will Trash"
+            statePill.textColor = .systemRed
+        default:
+            segmented.selectedSegment = -1
+            statePill.stringValue = ""
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelectRow?(rowIndex)
+        super.mouseDown(with: event)
+    }
+
+    @objc private func onOpenClicked() {
+        onSelectRow?(rowIndex)
+        onOpenApp?(rowIndex)
+    }
+
+    @objc private func onSegmentChanged() {
+        onSelectRow?(rowIndex)
+        let chosen: String?
+        switch segmented.selectedSegment {
+        case 0: chosen = "KEEP"
+        case 1: chosen = "SNOOZE"
+        case 2: chosen = (item.deleteEnabled ?? true) ? "DELETE" : nil
+        default: chosen = nil
+        }
+        if chosen == currentDecision {
+            setDecision(nil)
+            onDecisionChanged?(rowIndex, nil)
+        } else {
+            setDecision(chosen)
+            onDecisionChanged?(rowIndex, chosen)
+        }
+    }
+}
+
+final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let payload: BatchReviewPayload
+    var decisions: [String: String] = [:]
+    var selectedIndex = 0
+    var rowViews: [BatchAppRowView] = []
+    var summaryLabel: NSTextField?
+    var applyButton: NSButton?
+    var keyMonitor: Any?
+    var didFinish = false
+
+    let window: KeyablePanel
+
+    init(payload: BatchReviewPayload) {
+        self.payload = payload
+        let height = min(580, max(280, 160 + payload.items.count * 74))
+        let panel = KeyablePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: height),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.minSize = NSSize(width: 680, height: 260)
+        self.window = panel
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        window.title = "Idle Maintenance"
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.delegate = self
+        setupMenuBar()
+        setupUI()
+        installKeyMonitor()
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func setupMenuBar() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu(title: "Idle Maintenance")
+        let closeItem = appMenu.addItem(withTitle: "Close Review", action: #selector(onCancel), keyEquivalent: "w")
+        closeItem.target = self
+        appMenuItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func setupUI() {
+        let bounds = window.contentRect(forFrameRect: window.frame)
+        let content = NSView(frame: bounds)
+        window.contentView = content
+
+        let titleText = payload.title ?? "Review stale applications (\(payload.items.count))"
+        let header = NSTextField(labelWithString: titleText)
+        header.font = .systemFont(ofSize: 16, weight: .semibold)
+        header.frame = NSRect(x: 20, y: bounds.height - 38, width: bounds.width - 40, height: 24)
+        header.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(header)
+
+        let hint = NSTextField(labelWithString: "↑/↓ select • K Keep • S Snooze • T Trash • O Open • U Clear • ⌘↩ Apply • Esc Close")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: 20, y: bounds.height - 58, width: bounds.width - 40, height: 18)
+        hint.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(hint)
+
+        let scrollHeight = max(100, bounds.height - 134)
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 66, width: bounds.width - 32, height: scrollHeight))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.autoresizingMask = [.width, .height]
+
+        let rowHeight: CGFloat = 72
+        let docHeight = max(scrollHeight, CGFloat(payload.items.count) * rowHeight + 8)
+        let docView = NSView(frame: NSRect(x: 0, y: 0, width: scroll.bounds.width, height: docHeight))
+        docView.autoresizingMask = [.width]
+
+        rowViews.removeAll()
+        for (index, item) in payload.items.enumerated() {
+            let y = docHeight - CGFloat(index + 1) * rowHeight - 4
+            let row = BatchAppRowView(
+                frame: NSRect(x: 0, y: y, width: docView.bounds.width, height: rowHeight),
+                index: index,
+                item: item
+            )
+            row.autoresizingMask = [.width, .minYMargin]
+            row.onSelectRow = { [weak self] idx in
+                self?.selectRow(idx)
+            }
+            row.onDecisionChanged = { [weak self] idx, decision in
+                self?.recordDecision(index: idx, decision: decision, autoAdvance: false)
+            }
+            row.onOpenApp = { [weak self] idx in
+                self?.openApp(index: idx)
+            }
+            docView.addSubview(row)
+            rowViews.append(row)
+        }
+        scroll.documentView = docView
+        content.addSubview(scroll)
+
+        let summary = NSTextField(labelWithString: "")
+        summary.font = .systemFont(ofSize: 11.5, weight: .medium)
+        summary.textColor = .secondaryLabelColor
+        summary.frame = NSRect(x: 20, y: 24, width: 320, height: 20)
+        summary.autoresizingMask = [.width, .maxYMargin]
+        content.addSubview(summary)
+        summaryLabel = summary
+
+        let snoozeRest = NSButton(title: "Snooze Rest", target: self, action: #selector(onSnoozeRest))
+        snoozeRest.bezelStyle = .rounded
+        snoozeRest.frame = NSRect(x: bounds.width - 420, y: 18, width: 102, height: 30)
+        snoozeRest.autoresizingMask = [.minXMargin, .maxYMargin]
+        content.addSubview(snoozeRest)
+
+        let keepRest = NSButton(title: "Keep Rest", target: self, action: #selector(onKeepRest))
+        keepRest.bezelStyle = .rounded
+        keepRest.frame = NSRect(x: bounds.width - 310, y: 18, width: 90, height: 30)
+        keepRest.autoresizingMask = [.minXMargin, .maxYMargin]
+        content.addSubview(keepRest)
+
+        let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(onCancel))
+        cancelBtn.bezelStyle = .rounded
+        cancelBtn.frame = NSRect(x: bounds.width - 212, y: 18, width: 80, height: 30)
+        cancelBtn.autoresizingMask = [.minXMargin, .maxYMargin]
+        content.addSubview(cancelBtn)
+
+        let applyBtn = NSButton(title: "Apply", target: self, action: #selector(onApply))
+        applyBtn.bezelStyle = .rounded
+        applyBtn.keyEquivalent = "\r"
+        applyBtn.frame = NSRect(x: bounds.width - 124, y: 18, width: 104, height: 30)
+        applyBtn.autoresizingMask = [.minXMargin, .maxYMargin]
+        content.addSubview(applyBtn)
+        applyButton = applyBtn
+
+        selectRow(0)
+        updateSummary()
+    }
+
+    private func selectRow(_ index: Int) {
+        guard !rowViews.isEmpty else { return }
+        selectedIndex = max(0, min(index, rowViews.count - 1))
+        for (idx, row) in rowViews.enumerated() {
+            row.setSelected(idx == selectedIndex)
+        }
+        rowViews[selectedIndex].scrollToVisible(rowViews[selectedIndex].bounds)
+    }
+
+    private func recordDecision(index: Int, decision: String?, autoAdvance: Bool) {
+        guard index >= 0 && index < payload.items.count else { return }
+        let item = payload.items[index]
+        if decision == "DELETE" && !(item.deleteEnabled ?? true) {
+            summaryLabel?.stringValue = "Delete is disabled for \(item.name) (unknown restore source)."
+            return
+        }
+        if let decision = decision {
+            decisions[item.path] = decision
+        } else {
+            decisions.removeValue(forKey: item.path)
+        }
+        rowViews[index].setDecision(decision)
+        updateSummary()
+        if autoAdvance {
+            advanceSelection(from: index)
+        }
+    }
+
+    private func advanceSelection(from index: Int) {
+        guard payload.items.count > 1 else { return }
+        for offset in 1..<payload.items.count {
+            let candidate = (index + offset) % payload.items.count
+            if decisions[payload.items[candidate].path] == nil {
+                selectRow(candidate)
+                return
+            }
+        }
+        if index + 1 < payload.items.count {
+            selectRow(index + 1)
+        }
+    }
+
+    private func openApp(index: Int) {
+        guard index >= 0 && index < payload.items.count else { return }
+        let item = payload.items[index]
+        let opened = NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
+        summaryLabel?.stringValue = opened
+            ? "Opened \(item.name)—choose Keep, Snooze, or Trash."
+            : "Could not open \(item.name)."
+    }
+
+    private func updateSummary() {
+        var keepCount = 0
+        var snoozeCount = 0
+        var deleteCount = 0
+        var adminDeleteCount = 0
+        for item in payload.items {
+            switch decisions[item.path] {
+            case "KEEP": keepCount += 1
+            case "SNOOZE": snoozeCount += 1
+            case "DELETE":
+                deleteCount += 1
+                if item.requiresAdmin ?? false { adminDeleteCount += 1 }
+            default: break
+            }
+        }
+        let untouched = payload.items.count - (keepCount + snoozeCount + deleteCount)
+        var parts: [String] = []
+        if deleteCount > 0 {
+            let authNote = adminDeleteCount > 0 ? " (\(adminDeleteCount) auth)" : ""
+            parts.append("\(deleteCount) Trash\(authNote)")
+        }
+        if keepCount > 0 { parts.append("\(keepCount) Keep") }
+        if snoozeCount > 0 { parts.append("\(snoozeCount) Snooze") }
+        if untouched > 0 { parts.append("\(untouched) untouched") }
+        summaryLabel?.stringValue = parts.isEmpty ? "No changes selected" : parts.joined(separator: " • ")
+        applyButton?.title = deleteCount > 0 ? "Apply (\(deleteCount) Trash)" : "Apply"
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if event.keyCode == 53 { // Escape
+                self.onCancel()
+                return nil
+            }
+            if flags.contains(.command) && (event.keyCode == 36 || event.keyCode == 76) {
+                self.onApply()
+                return nil
+            }
+            if flags.contains(.command) {
+                return event
+            }
+            switch event.keyCode {
+            case 126: // Up
+                self.selectRow(self.selectedIndex - 1)
+                return nil
+            case 125: // Down
+                self.selectRow(self.selectedIndex + 1)
+                return nil
+            case 48: // Tab
+                if flags.contains(.shift) {
+                    self.selectRow(self.selectedIndex - 1)
+                } else {
+                    self.selectRow(self.selectedIndex + 1)
+                }
+                return nil
+            case 51, 117: // Backspace / Forward Delete
+                self.recordDecision(index: self.selectedIndex, decision: nil, autoAdvance: false)
+                return nil
+            case 36, 76: // Return / Enter
+                if !self.decisions.isEmpty {
+                    self.onApply()
+                } else {
+                    self.summaryLabel?.stringValue = "Press K, S, or T to choose an action (or Esc to cancel)."
+                }
+                return nil
+            default:
+                break
+            }
+            guard let key = event.charactersIgnoringModifiers?.lowercased() else { return event }
+            switch key {
+            case "k":
+                self.recordDecision(index: self.selectedIndex, decision: "KEEP", autoAdvance: true)
+                return nil
+            case "s":
+                self.recordDecision(index: self.selectedIndex, decision: "SNOOZE", autoAdvance: true)
+                return nil
+            case "t":
+                self.recordDecision(index: self.selectedIndex, decision: "DELETE", autoAdvance: true)
+                return nil
+            case "o":
+                self.openApp(index: self.selectedIndex)
+                return nil
+            case "u":
+                self.recordDecision(index: self.selectedIndex, decision: nil, autoAdvance: false)
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    @objc private func onSnoozeRest() {
+        for (idx, item) in payload.items.enumerated() where decisions[item.path] == nil {
+            decisions[item.path] = "SNOOZE"
+            rowViews[idx].setDecision("SNOOZE")
+        }
+        updateSummary()
+    }
+
+    @objc private func onKeepRest() {
+        for (idx, item) in payload.items.enumerated() where decisions[item.path] == nil {
+            decisions[item.path] = "KEEP"
+            rowViews[idx].setDecision("KEEP")
+        }
+        updateSummary()
+    }
+
+    @objc private func onCancel() {
+        finish(cancelled: true)
+    }
+
+    @objc private func onApply() {
+        finish(cancelled: false)
+    }
+
+    private func finish(cancelled: Bool) {
+        guard !didFinish else { return }
+        didFinish = true
+        window.orderOut(nil)
+        emitJSON(BatchReviewResponse(cancelled: cancelled, decisions: cancelled ? [:] : decisions))
+        NSApp.terminate(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            Foundation.exit(0)
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        finish(cancelled: true)
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        if !didFinish {
+            finish(cancelled: true)
+        }
+        return true
+    }
+}
+
+func runBatchAppReviewCommand() -> Never {
+    let inputData = FileHandle.standardInput.readDataToEndOfFile()
+    guard let payload = try? JSONDecoder().decode(BatchReviewPayload.self, from: inputData),
+          !payload.items.isEmpty else {
+        emitJSON(BatchReviewResponse(cancelled: true, decisions: [:]))
+        Foundation.exit(0)
+    }
+    let delegate = BatchReviewApp(payload: payload)
+    let app = NSApplication.shared
+    app.delegate = delegate
+    app.setActivationPolicy(.regular)
+    app.run()
+    Foundation.exit(0)
+}
+
 let args = CommandLine.arguments
 ProcessInfo.processInfo.processName = "Idle Maintenance"
 UserDefaults.standard.set("Idle Maintenance", forKey: "CFBundleName")
 UserDefaults.standard.set("Idle Maintenance", forKey: "CFBundleExecutable")
 
-if args.count >= 2, args[1] == "--session" {
+if args.count >= 2, args[1] == "--idle-state" {
+    runIdleStateCommand()
+} else if args.count >= 2, args[1] == "--batch-trash" {
+    runBatchTrashCommand()
+} else if args.count >= 2, args[1] == "--batch-app-review" {
+    runBatchAppReviewCommand()
+} else if args.count >= 2, args[1] == "--session" {
     let delegate = MaintenanceApp(sessionMode: true)
     let app = NSApplication.shared
     app.delegate = delegate

@@ -10,7 +10,7 @@ from typing import Any
 
 from idle_config import keep_entry_is_active
 from process_review import next_process_keep_delay_days, process_keep_is_active, record_process_keep
-from prompt_session import ask_review, close_review_session
+from prompt_session import ask_batch_app_review, ask_review, close_review_session
 
 
 def _cpu_samples(proc: dict[str, Any]) -> list[float]:
@@ -219,12 +219,41 @@ def prompt_app(
     return value if value in {"SNOOZE", "KEEP", "DELETE", "TRY", "QUIT"} else "QUIT"
 
 
+def prompt_app_batch(
+    core: Any,
+    items: list[dict[str, Any]],
+    *,
+    snooze_hours: float = 720,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Show all eligible stale apps in a single fast selection window."""
+    if not items:
+        return {"cancelled": False, "decisions": {}}
+    payload = {
+        "title": title or f"Review stale applications ({len(items)})",
+        "snoozeHours": snooze_hours,
+        "items": items,
+    }
+    response = ask_batch_app_review(core.BASE_DIR, payload)
+    cancelled = bool(response.get("cancelled", False))
+    raw_decisions = response.get("decisions") if isinstance(response.get("decisions"), dict) else {}
+    allowed = {"KEEP", "SNOOZE", "DELETE"}
+    decisions = {
+        str(path): str(action).upper()
+        for path, action in raw_decisions.items()
+        if str(action).upper() in allowed
+    }
+    return {"cancelled": cancelled, "decisions": {} if cancelled else decisions}
+
+
 def run_process_audit(
     core: Any,
     pr: Any,
     config: dict[str, Any],
     prompt_budget: int | None = None,
     planned_app_output: list[str] | None = None,
+    idle_gate_check: Any | None = None,
+    deferred_out: list[str] | None = None,
 ) -> tuple[bool, int]:
     """Process audit with an exact pending count for the complete current run."""
     limit = int(config.get("process_max_prompts", core.DEFAULT_MAX_PROMPTS))
@@ -291,6 +320,17 @@ def run_process_audit(
             continue
         keep_days = next_process_keep_delay_days(config, whitelist, proc)
         remaining = max(1, run_pending - done)
+        if idle_gate_check is not None:
+            idle_ok, idle_reason = idle_gate_check()
+            if not idle_ok:
+                if deferred_out is not None:
+                    deferred_out.append(str(idle_reason))
+                close_review_session(core.BASE_DIR)
+                for worker in background_actions:
+                    worker.join(timeout=6.0)
+                core.save_json(core.PROCESS_QUEUE_PATH, current)
+                core.save_json(core.PROCESS_WHITELIST_PATH, whitelist)
+                return False, done
         action = prompt_process(
             core,
             pr,
@@ -338,13 +378,24 @@ def run_process_audit(
 def install(core: Any, process_review_module: Any) -> None:
     """Overlay only review presentation/session behavior on the compatibility core."""
     pr = process_review_module
-    core.prompt_user = lambda app_path, close_on_unfocus=True, detail="", snooze_hours=720, keep_days=60: prompt_app(
+    default_prompt_user = lambda app_path, close_on_unfocus=True, detail="", snooze_hours=720, keep_days=60: prompt_app(
         core, app_path, close_on_unfocus, detail, snooze_hours, keep_days
+    )
+    core.prompt_user = default_prompt_user
+    core._DEFAULT_PROMPT_USER = default_prompt_user
+    core.prompt_app_batch = lambda items, snooze_hours=720, title=None: prompt_app_batch(
+        core, items, snooze_hours=snooze_hours, title=title
     )
     core.prompt_process = lambda proc, snooze_hours=24, keep_days=1: prompt_process(
         core, pr, proc, snooze_hours, keep_days
     )
-    core.run_process_audit = lambda config, prompt_budget=None, planned_app_output=None: run_process_audit(
-        core, pr, config, prompt_budget, planned_app_output
+    core.run_process_audit = lambda config, prompt_budget=None, planned_app_output=None, idle_gate_check=None, deferred_out=None: run_process_audit(
+        core,
+        pr,
+        config,
+        prompt_budget,
+        planned_app_output,
+        idle_gate_check=idle_gate_check,
+        deferred_out=deferred_out,
     )
     core._PERSISTENT_REVIEW_UI_INSTALLED = True
