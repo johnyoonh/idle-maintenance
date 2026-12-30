@@ -43,18 +43,31 @@ final class ActionButton: NSButton {
 final class KeyablePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override init(
+        contentRect: NSRect,
+        styleMask style: NSWindow.StyleMask,
+        backing backingStoreType: NSWindow.BackingStoreType,
+        defer flag: Bool
+    ) {
+        super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
+        // Persist visibly when another app takes focus or when opening an app for inspection.
+        self.hidesOnDeactivate = false
+    }
 }
 
 final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let window: KeyablePanel = {
         let panel = KeyablePanel(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
-            styleMask: [.titled, .closable],
+            styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         return panel
     }()
     let sessionMode: Bool
@@ -191,8 +204,15 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showWindow() {
+        window.deminiaturize(nil)
+        window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
     }
 
     func showLoadingWindow() {
@@ -556,15 +576,11 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        if !didFinish {
-            didFinish = true
-            emit("QUIT")
-        }
-        return true
+        return didFinish
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if canCloseOnUnfocus && closeOnUnfocus { finish("QUIT") }
+        // Keep the review window open across focus changes; never auto-close on unfocus.
     }
 }
 
@@ -1066,6 +1082,9 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var rowViews: [BatchAppRowView] = []
     var summaryLabel: NSTextField?
     var applyButton: NSButton?
+    var statusItem: NSStatusItem?
+    var alwaysOnTopItem: NSMenuItem?
+    var keepOnTop = true
     var keyMonitor: Any?
     var didFinish = false
 
@@ -1076,12 +1095,14 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let height = min(580, max(280, 160 + payload.items.count * 74))
         let panel = KeyablePanel(
             contentRect: NSRect(x: 0, y: 0, width: 780, height: height),
-            styleMask: [.titled, .closable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.minSize = NSSize(width: 680, height: 260)
         self.window = panel
         super.init()
@@ -1091,14 +1112,14 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "Idle Maintenance"
         window.center()
         window.isReleasedWhenClosed = false
-        window.level = .floating
+        window.hidesOnDeactivate = false
+        window.level = keepOnTop ? .floating : .normal
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.delegate = self
         setupMenuBar()
         setupUI()
         installKeyMonitor()
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        showWindow()
     }
 
     private func setupMenuBar() {
@@ -1106,10 +1127,50 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu(title: "Idle Maintenance")
+        let showMenuItem = appMenu.addItem(withTitle: "Show Review", action: #selector(showWindow), keyEquivalent: "")
+        showMenuItem.target = self
         let closeItem = appMenu.addItem(withTitle: "Close Review", action: #selector(onCancel), keyEquivalent: "w")
         closeItem.target = self
         appMenuItem.submenu = appMenu
         NSApp.mainMenu = mainMenu
+
+        if statusItem == nil {
+            let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            status.button?.title = "🛠"
+            status.button?.toolTip = "Idle Maintenance Review"
+            statusItem = status
+        }
+        let menu = NSMenu(title: "Idle Maintenance")
+        let showItem = menu.addItem(withTitle: "Show Review", action: #selector(showWindow), keyEquivalent: "")
+        showItem.target = self
+        let pinItem = menu.addItem(withTitle: "Keep Window on Top", action: #selector(onToggleAlwaysOnTop), keyEquivalent: "")
+        pinItem.target = self
+        pinItem.state = keepOnTop ? .on : .off
+        alwaysOnTopItem = pinItem
+        menu.addItem(NSMenuItem.separator())
+        let applyItem = menu.addItem(withTitle: "Apply Decisions", action: #selector(onApply), keyEquivalent: "")
+        applyItem.target = self
+        let closeReview = menu.addItem(withTitle: "Close Review", action: #selector(onCancel), keyEquivalent: "")
+        closeReview.target = self
+        statusItem?.menu = menu
+    }
+
+    @objc func showWindow() {
+        window.deminiaturize(nil)
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func onToggleAlwaysOnTop() {
+        keepOnTop.toggle()
+        window.level = keepOnTop ? .floating : .normal
+        alwaysOnTopItem?.state = keepOnTop ? .on : .off
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
     }
 
     private func setupUI() {
@@ -1379,6 +1440,7 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !didFinish else { return }
         didFinish = true
         window.orderOut(nil)
+        statusItem = nil
         emitJSON(BatchReviewResponse(cancelled: cancelled, decisions: cancelled ? [:] : decisions))
         NSApp.terminate(nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -1393,10 +1455,7 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        if !didFinish {
-            finish(cancelled: true)
-        }
-        return true
+        return didFinish
     }
 }
 

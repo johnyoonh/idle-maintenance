@@ -197,7 +197,7 @@ def _planned_app_reviews(
 def prompt_app(
     core: Any,
     app_path: str,
-    close_on_unfocus: bool = True,
+    close_on_unfocus: bool = False,
     detail: str = "",
     snooze_hours: float = 720,
     keep_days: float = 60,
@@ -378,7 +378,7 @@ def run_process_audit(
 def install(core: Any, process_review_module: Any) -> None:
     """Overlay only review presentation/session behavior on the compatibility core."""
     pr = process_review_module
-    default_prompt_user = lambda app_path, close_on_unfocus=True, detail="", snooze_hours=720, keep_days=60: prompt_app(
+    default_prompt_user = lambda app_path, close_on_unfocus=False, detail="", snooze_hours=720, keep_days=60: prompt_app(
         core, app_path, close_on_unfocus, detail, snooze_hours, keep_days
     )
     core.prompt_user = default_prompt_user

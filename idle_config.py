@@ -51,7 +51,7 @@ DEFAULT_CONFIG = {
     "keep_backoff_max_days": 365,
     "max_prompts": 5,
     "max_entries_per_idle_return": 5,
-    "close_on_unfocus": True,
+    "close_on_unfocus": False,
     "app_usage_minimum_dwell_seconds": 120,
     "process_max_prompts": 5,
     "process_high_cpu_threshold": 75.0,

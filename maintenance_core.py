@@ -371,7 +371,7 @@ end run
         outcomes[app_path] = (not os.path.exists(app_path)) and os.path.exists(dest_path)
     return outcomes
 
-def prompt_user(app_path, close_on_unfocus=True, detail="", snooze_hours=720, keep_days=60):
+def prompt_user(app_path, close_on_unfocus=False, detail="", snooze_hours=720, keep_days=60):
     app_name = os.path.basename(app_path)
     swift_script = os.path.join(BASE_DIR, "prompt.swift")
     try:

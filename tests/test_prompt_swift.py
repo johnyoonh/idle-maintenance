@@ -54,6 +54,17 @@ class PromptSwiftTests(unittest.TestCase):
         self.assertIn('if sessionMode && result != "QUIT" && pendingApprovals != 1 {', text)
         self.assertIn('if action.result == "INVESTIGATE" && !copyText.isEmpty {', text)
 
+    def test_review_windows_persist_when_focus_is_lost(self):
+        text = (ROOT / "prompt.swift").read_text(encoding="utf-8")
+        self.assertIn("self.hidesOnDeactivate = false", text)
+        self.assertIn("panel.hidesOnDeactivate = false", text)
+        self.assertIn("panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]", text)
+        self.assertIn("func applicationShouldHandleReopen(", text)
+        self.assertIn("Keep Window on Top", text)
+        self.assertNotIn('if canCloseOnUnfocus && closeOnUnfocus { finish("QUIT") }', text)
+        import idle_config
+        self.assertFalse(idle_config.DEFAULT_CONFIG["close_on_unfocus"])
+
 
 if __name__ == "__main__":
     unittest.main()
