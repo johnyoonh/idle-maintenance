@@ -6,6 +6,7 @@ import tempfile
 import time
 from datetime import datetime
 from maintenance_logger import log_slowdown, log_timeout
+from workload_policy import DEFAULT_POLICY as DEFAULT_WORKLOAD_POLICY
 
 APP_SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/idle-maintenance")
 XDG_CONFIG_DIR = os.path.expanduser("~/.config/idle-watcher")
@@ -14,6 +15,7 @@ DEFAULT_HANDOFF_URL = "taskforge://upcoming"
 LOCAL_BIN_DIR = os.path.expanduser("~/.local/bin")
 
 DEFAULT_CONFIG = {
+    "workload_policy": DEFAULT_WORKLOAD_POLICY.copy(),
     "handoff_app": DEFAULT_HANDOFF_APP,
     "handoff_url": DEFAULT_HANDOFF_URL,
     "show_shortcuts_on_finish": True,

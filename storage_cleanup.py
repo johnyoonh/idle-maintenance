@@ -5,6 +5,7 @@ import argparse, fcntl, json, os, shutil, sys, time
 from pathlib import Path
 import storage_cleanup_core as _core
 from idle_config import atomic_write_json, disk_busy_status, load_config, read_json_file
+from workload_policy import collect_policy, DEFERRED
 
 DAY = _core.DAY; Report = _core.Report; DEFAULT_LOG = _core.DEFAULT_LOG; DEFAULT_LOCK = _core.DEFAULT_LOCK
 write_report = _core.write_report; path_size = _core.path_size
@@ -69,6 +70,10 @@ def main(argv=None):
     args = parse_args(argv); root = load_config(Path(__file__).resolve().parent)
     config = root.get("storage_cleanup", {})
     if not isinstance(config, dict) or not config.get("enabled", True): return 0
+    workload = collect_policy(root)
+    if not args.dry_run and not workload["may_run"]:
+        print(workload["summary"], file=sys.stderr)
+        return DEFERRED
     if config.get("defer_when_disk_busy", True) and not args.ignore_disk_busy and not args.dry_run:
         status = disk_busy_status(root)
         if status.get("busy"):
