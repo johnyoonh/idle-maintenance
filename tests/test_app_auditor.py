@@ -1,14 +1,27 @@
 from __future__ import annotations
 
 import os
+import plistlib
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import app_auditor
+
+
+def _make_app(path: Path, info: dict | None = None, *, system_extension: bool = False) -> Path:
+    contents = path / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    if info is not None:
+        with open(contents / "Info.plist", "wb") as handle:
+            plistlib.dump(info, handle)
+    if system_extension:
+        (contents / "Library" / "SystemExtensions").mkdir(parents=True, exist_ok=True)
+    return path
 
 
 class AppAuditorTests(unittest.TestCase):
@@ -176,6 +189,240 @@ class AppAuditorTests(unittest.TestCase):
                     now_ts=os.stat(regular_old).st_mtime + 30 * 86400,
                 )
             )
+
+    def test_discovery_skips_hidden_apps_and_hidden_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            visible = root / "Visible.app"
+            hidden_app = root / ".HiddenDriver.app"
+            hidden_dir_app = root / ".BuildTemp" / "TempHelper.app"
+            visible.mkdir()
+            hidden_app.mkdir()
+            hidden_dir_app.mkdir(parents=True)
+
+            result = app_auditor.discover_apps([str(root)])
+
+        self.assertEqual(result, [str(visible)])
+
+    def test_launchd_associated_bundle_ids_and_file_urls_exclude_daemon_backed_apps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launch_daemons = root / "LaunchDaemons"
+            launch_agents = root / "LaunchAgents"
+            launch_daemons.mkdir()
+            launch_agents.mkdir()
+
+            scheduler_app = _make_app(
+                root / "Applications" / "BackupScheduler.app",
+                {"CFBundleIdentifier": "com.example.backupscheduler.app"},
+            )
+            url_agent_app = _make_app(
+                root / "Applications" / "ScheduledTool.app",
+                {"CFBundleIdentifier": "com.example.scheduledtool"},
+            )
+            regular_app = _make_app(
+                root / "Applications" / "RegularApp.app",
+                {"CFBundleIdentifier": "com.example.regular"},
+            )
+
+            with open(launch_daemons / "com.example.backupscheduler.daemon.plist", "wb") as handle:
+                plistlib.dump(
+                    {
+                        "Label": "com.example.backupscheduler.daemon",
+                        "ProgramArguments": ["/Library/Example/scheduler-daemon"],
+                        "AssociatedBundleIdentifiers": "com.example.backupscheduler.app",
+                    },
+                    handle,
+                )
+            with open(launch_agents / "com.example.scheduledtool.plist", "wb") as handle:
+                plistlib.dump(
+                    {
+                        "Label": "com.example.scheduledtool",
+                        "ProgramArguments": [f"file://{url_agent_app}/"],
+                        "AssociatedBundleIdentifiers": ["com.example.other"],
+                    },
+                    handle,
+                )
+
+            paths, bundle_ids = app_auditor.launchd_referenced_apps(
+                [str(launch_agents), str(launch_daemons)]
+            )
+            future_ts = os.stat(regular_app).st_mtime + 30 * 86400
+            config = {"app_min_age_days": 14}
+
+            self.assertIn("com.example.backupscheduler.app", bundle_ids)
+            self.assertTrue(
+                app_auditor.is_excluded_app(
+                    str(scheduler_app),
+                    config,
+                    paths,
+                    now_ts=future_ts,
+                    launchd_bundle_ids=bundle_ids,
+                )
+            )
+            self.assertTrue(
+                app_auditor.is_excluded_app(
+                    str(url_agent_app),
+                    config,
+                    paths,
+                    now_ts=future_ts,
+                    launchd_bundle_ids=bundle_ids,
+                )
+            )
+            self.assertFalse(
+                app_auditor.is_excluded_app(
+                    str(regular_app),
+                    config,
+                    paths,
+                    now_ts=future_ts,
+                    launchd_bundle_ids=bundle_ids,
+                )
+            )
+
+    def test_excludes_tcc_permission_helpers_system_extensions_and_running_apps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            user_apps = fake_home / "Applications"
+            sys_apps = root / "Applications"
+
+            user_perm_app = _make_app(
+                user_apps / "AutomationPermissions.app",
+                {"CFBundleIdentifier": "com.example.automation-permissions"},
+            )
+            menubar_perm_app = _make_app(
+                sys_apps / "MenuBarHelper.app",
+                {"CFBundleIdentifier": "com.example.menubar-helper", "LSUIElement": True},
+            )
+            regular_tcc_gui_app = _make_app(
+                sys_apps / "RegularGuiApp.app",
+                {"CFBundleIdentifier": "com.example.regular-gui"},
+            )
+            sysext_app = _make_app(
+                sys_apps / "DriverHost.app",
+                {"CFBundleIdentifier": "com.example.driver-host"},
+                system_extension=True,
+            )
+            running_app = _make_app(
+                sys_apps / "RunningUtility.app",
+                {"CFBundleIdentifier": "com.example.running"},
+            )
+            ignored_bid_app = _make_app(
+                sys_apps / "CustomIgnored.app",
+                {"CFBundleIdentifier": "com.example.ignored-id"},
+            )
+            denied_tcc_app = _make_app(
+                user_apps / "DeniedPerm.app",
+                {"CFBundleIdentifier": "com.example.denied-perm"},
+            )
+
+            tcc_db = root / "TCC.db"
+            conn = sqlite3.connect(tcc_db)
+            conn.execute("CREATE TABLE access (service TEXT, client TEXT, auth_value INTEGER)")
+            conn.executemany(
+                "INSERT INTO access (service, client, auth_value) VALUES (?, ?, ?)",
+                [
+                    ("kTCCServiceSystemPolicyAllFiles", "com.example.automation-permissions", 2),
+                    ("kTCCServiceAccessibility", "com.example.menubar-helper", 2),
+                    ("kTCCServiceAccessibility", "com.example.regular-gui", 2),
+                    ("kTCCServiceSystemPolicyAllFiles", "com.example.denied-perm", 0),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            tcc_bids, tcc_paths = app_auditor.tcc_granted_clients([str(tcc_db)])
+            ps_runner = Mock(
+                return_value=SimpleNamespace(
+                    returncode=0,
+                    stdout=f"{running_app}/Contents/MacOS/RunningUtility --background\n",
+                )
+            )
+            running_set = app_auditor.running_app_paths(command_runner=ps_runner)
+
+            future_ts = os.stat(regular_tcc_gui_app).st_mtime + 30 * 86400
+            config = {
+                "app_min_age_days": 14,
+                "ignored_bundle_ids": ["COM.EXAMPLE.IGNORED-ID"],
+            }
+
+            with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+                self.assertTrue(
+                    app_auditor.is_excluded_app(
+                        str(user_perm_app),
+                        config,
+                        set(),
+                        now_ts=future_ts,
+                        tcc_bundle_ids=tcc_bids,
+                        tcc_app_paths=tcc_paths,
+                    )
+                )
+                self.assertTrue(
+                    app_auditor.is_excluded_app(
+                        str(menubar_perm_app),
+                        config,
+                        set(),
+                        now_ts=future_ts,
+                        tcc_bundle_ids=tcc_bids,
+                        tcc_app_paths=tcc_paths,
+                    )
+                )
+                self.assertFalse(
+                    app_auditor.is_excluded_app(
+                        str(regular_tcc_gui_app),
+                        config,
+                        set(),
+                        now_ts=future_ts,
+                        tcc_bundle_ids=tcc_bids,
+                        tcc_app_paths=tcc_paths,
+                    )
+                )
+                self.assertFalse(
+                    app_auditor.is_excluded_app(
+                        str(denied_tcc_app),
+                        config,
+                        set(),
+                        now_ts=future_ts,
+                        tcc_bundle_ids=tcc_bids,
+                        tcc_app_paths=tcc_paths,
+                    )
+                )
+                self.assertTrue(
+                    app_auditor.is_excluded_app(
+                        str(sysext_app),
+                        config,
+                        set(),
+                        now_ts=future_ts,
+                    )
+                )
+                self.assertTrue(
+                    app_auditor.is_excluded_app(
+                        str(running_app),
+                        config,
+                        set(),
+                        now_ts=future_ts,
+                        running_apps=running_set,
+                    )
+                )
+                self.assertTrue(
+                    app_auditor.is_excluded_app(
+                        str(ignored_bid_app),
+                        config,
+                        set(),
+                        now_ts=future_ts,
+                    )
+                )
+                # Opting out of TCC permission exclusion restores regular checking.
+                self.assertFalse(
+                    app_auditor.is_excluded_app(
+                        str(menubar_perm_app),
+                        {"app_min_age_days": 14, "exclude_permission_apps": False},
+                        set(),
+                        now_ts=future_ts,
+                        tcc_bundle_ids=tcc_bids,
+                        tcc_app_paths=tcc_paths,
+                    )
+                )
 
 
 if __name__ == "__main__":

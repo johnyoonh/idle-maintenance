@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 import plistlib
+import sqlite3
 import subprocess
 import os
 import time
 from datetime import datetime
+from urllib.parse import unquote, urlparse
 from idle_config import (
     APP_SUPPORT_DIR,
     atomic_write_json,
@@ -30,25 +32,50 @@ WHITELIST = [
     "App Store.app", "System Settings.app", "iTerm.app"
 ]
 DEFAULT_EXCLUDED_APP_DIRS = ("~/Applications/Local Automation",)
+DEFAULT_LAUNCHD_DIRS = (
+    "~/Library/LaunchAgents",
+    "/Library/LaunchAgents",
+    "/Library/LaunchDaemons",
+)
+DEFAULT_TCC_DB_PATHS = (
+    "/Library/Application Support/com.apple.TCC/TCC.db",
+    "~/Library/Application Support/com.apple.TCC/TCC.db",
+)
+PRIVILEGED_TCC_SERVICES = (
+    "kTCCServiceSystemPolicyAllFiles",
+    "kTCCServiceAccessibility",
+    "kTCCServiceListenEvent",
+    "kTCCServicePostEvent",
+    "kTCCServiceEndpointSecurityClient",
+    "kTCCServiceSystemPolicySysAdminFiles",
+)
 DEFAULT_APP_MIN_AGE_DAYS = 14
 
 
 def _extract_app_bundle_path(raw_value):
     if not isinstance(raw_value, str) or ".app" not in raw_value:
         return None
+    value = raw_value.strip()
+    if value.startswith("file://"):
+        parsed = urlparse(value)
+        value = unquote(parsed.path or "")
     marker = ".app"
-    idx = raw_value.find(marker)
-    candidate = raw_value[: idx + len(marker)]
+    idx = value.find(marker)
+    if idx < 0:
+        return None
+    candidate = value[: idx + len(marker)]
     if candidate.endswith(".app"):
         return os.path.normcase(normalize_app_path(os.path.expanduser(candidate)))
     return None
 
 
-def launchagent_referenced_app_paths(launch_agents_dirs=None):
-    """Return normalized .app bundle paths referenced by active LaunchAgent plists."""
-    dirs = launch_agents_dirs or (os.path.expanduser("~/Library/LaunchAgents"),)
-    referenced = set()
-    for directory in dirs:
+def launchd_referenced_apps(launchd_dirs=None):
+    """Return (app_paths, associated_bundle_ids) referenced by LaunchAgents/LaunchDaemons."""
+    raw_dirs = launchd_dirs if launchd_dirs is not None else DEFAULT_LAUNCHD_DIRS
+    referenced_paths = set()
+    associated_bundle_ids = set()
+    for raw_dir in raw_dirs:
+        directory = os.path.expanduser(str(raw_dir))
         try:
             entries = os.scandir(directory)
         except OSError:
@@ -64,6 +91,14 @@ def launchagent_referenced_app_paths(launch_agents_dirs=None):
                     continue
                 if not isinstance(plist, dict):
                     continue
+                associated = plist.get("AssociatedBundleIdentifiers")
+                if isinstance(associated, str) and associated.strip():
+                    associated_bundle_ids.add(associated.strip().lower())
+                elif isinstance(associated, list):
+                    for item in associated:
+                        if isinstance(item, str) and item.strip():
+                            associated_bundle_ids.add(item.strip().lower())
+
                 values = []
                 if isinstance(plist.get("Program"), str):
                     values.append(plist["Program"])
@@ -72,22 +107,106 @@ def launchagent_referenced_app_paths(launch_agents_dirs=None):
                 for val in values:
                     bundle = _extract_app_bundle_path(val)
                     if bundle:
-                        referenced.add(bundle)
-    return referenced
+                        referenced_paths.add(bundle)
+    return referenced_paths, associated_bundle_ids
 
 
-def is_background_only_bundle(app_path):
+def launchagent_referenced_app_paths(launch_agents_dirs=None):
+    """Return normalized .app bundle paths referenced by active LaunchAgent/LaunchDaemon plists."""
+    paths, _bundle_ids = launchd_referenced_apps(launchd_dirs=launch_agents_dirs)
+    return paths
+
+
+def tcc_granted_clients(tcc_db_paths=None, services=PRIVILEGED_TCC_SERVICES):
+    """Return (bundle_ids, app_paths) granted privileged TCC permissions (best-effort, read-only)."""
+    raw_paths = tcc_db_paths if tcc_db_paths is not None else DEFAULT_TCC_DB_PATHS
+    service_list = tuple(services or ())
+    if not service_list:
+        return set(), set()
+
+    bundle_ids = set()
+    app_paths = set()
+    placeholders = ",".join("?" for _ in service_list)
+    query = (
+        f"SELECT DISTINCT client FROM access "
+        f"WHERE auth_value = 2 AND service IN ({placeholders})"
+    )
+    for raw_path in raw_paths:
+        db_path = os.path.expanduser(str(raw_path))
+        if not os.path.isfile(db_path):
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            for (client,) in conn.execute(query, service_list):
+                if not isinstance(client, str) or not client.strip():
+                    continue
+                cleaned = client.strip()
+                if cleaned.startswith("/") or ".app" in cleaned:
+                    bundle = _extract_app_bundle_path(cleaned)
+                    if bundle:
+                        app_paths.add(bundle)
+                else:
+                    bundle_ids.add(cleaned.lower())
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+    return bundle_ids, app_paths
+
+
+def running_app_paths(timeout=COMMAND_TIMEOUT_SECONDS, command_runner=subprocess.run):
+    """Return normalized .app bundle paths for currently running processes."""
+    running = set()
+    try:
+        result = command_runner(
+            ["ps", "-Axo", "command"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=max(0.1, timeout),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return running
+    if result.returncode != 0:
+        return running
+    for line in (result.stdout or "").splitlines():
+        if ".app/" not in line:
+            continue
+        candidate = line[: line.find(".app/") + 4].strip()
+        if candidate.startswith("/"):
+            running.add(os.path.normcase(normalize_app_path(candidate)))
+    return running
+
+
+def _load_bundle_info(app_path):
     info_plist = os.path.join(app_path, "Contents", "Info.plist")
     if not os.path.exists(info_plist):
-        return False
+        return {}
     try:
         with open(info_plist, "rb") as handle:
             info = plistlib.load(handle)
     except Exception:
-        return False
-    if not isinstance(info, dict):
-        return False
-    return bool(info.get("LSBackgroundOnly"))
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def is_background_only_bundle(app_path, info=None):
+    bundle_info = _load_bundle_info(app_path) if info is None else info
+    return bool(bundle_info.get("LSBackgroundOnly"))
+
+
+def is_agent_ui_bundle(app_path, info=None):
+    bundle_info = _load_bundle_info(app_path) if info is None else info
+    return bool(bundle_info.get("LSUIElement"))
+
+
+def has_system_extensions(app_path):
+    return os.path.isdir(os.path.join(app_path, "Contents", "Library", "SystemExtensions"))
 
 
 def bundle_age_days(app_path, now_ts=None):
@@ -102,9 +221,22 @@ def bundle_age_days(app_path, now_ts=None):
     return max(0.0, (now_value - float(created_or_mod)) / 86400.0)
 
 
-def is_excluded_app(app_path, config, launchagent_apps, now_ts=None):
+def is_excluded_app(
+    app_path,
+    config,
+    launchagent_apps,
+    now_ts=None,
+    *,
+    launchd_bundle_ids=None,
+    tcc_bundle_ids=None,
+    tcc_app_paths=None,
+    running_apps=None,
+):
     norm_app = os.path.normcase(normalize_app_path(app_path))
     app_name = os.path.basename(app_path)
+
+    if app_name.startswith("."):
+        return True
 
     excluded_dirs = config.get("excluded_app_dirs", DEFAULT_EXCLUDED_APP_DIRS)
     if isinstance(excluded_dirs, (list, tuple)):
@@ -125,8 +257,36 @@ def is_excluded_app(app_path, config, launchagent_apps, now_ts=None):
     if norm_app in launchagent_apps:
         return True
 
-    if is_background_only_bundle(app_path):
+    if running_apps and norm_app in running_apps:
         return True
+
+    bundle_info = _load_bundle_info(app_path)
+    bundle_id = str(bundle_info.get("CFBundleIdentifier") or "").strip().lower()
+
+    ignored_bundle_ids = config.get("ignored_bundle_ids", [])
+    if bundle_id and isinstance(ignored_bundle_ids, (list, tuple)):
+        if bundle_id in {str(item).strip().lower() for item in ignored_bundle_ids}:
+            return True
+
+    if bundle_id and launchd_bundle_ids and bundle_id in launchd_bundle_ids:
+        return True
+
+    if is_background_only_bundle(app_path, info=bundle_info):
+        return True
+
+    if has_system_extensions(app_path):
+        return True
+
+    if config.get("exclude_permission_apps", True):
+        has_tcc_grant = bool(
+            (bundle_id and tcc_bundle_ids and bundle_id in tcc_bundle_ids)
+            or (tcc_app_paths and norm_app in tcc_app_paths)
+        )
+        if has_tcc_grant:
+            user_apps_dir = os.path.normcase(normalize_app_path(os.path.expanduser("~/Applications")))
+            in_user_apps = norm_app.startswith(user_apps_dir + os.sep)
+            if in_user_apps or is_agent_ui_bundle(app_path, info=bundle_info):
+                return True
 
     min_age_days = float(config.get("app_min_age_days", DEFAULT_APP_MIN_AGE_DAYS))
     if min_age_days > 0:
@@ -266,6 +426,8 @@ def discover_apps(roots=None, deadline=None, now_fn=time.monotonic):
         for entry in first_level:
             if deadline is not None and now_fn() >= deadline:
                 return apps
+            if entry.name.startswith("."):
+                continue
             try:
                 if not entry.is_dir(follow_symlinks=False):
                     continue
@@ -279,6 +441,8 @@ def discover_apps(roots=None, deadline=None, now_fn=time.monotonic):
                     for child in children:
                         if deadline is not None and now_fn() >= deadline:
                             return apps
+                        if child.name.startswith("."):
+                            continue
                         if child.name.endswith(".app") and child.is_dir(follow_symlinks=False):
                             apps.append(child.path)
             except OSError:
@@ -300,7 +464,13 @@ def get_stale_apps(now_fn=time.monotonic):
     handoff_app_name = handoff_app if handoff_app.endswith(".app") else f"{handoff_app}.app"
     
     custom_whitelist = load_custom_whitelist()
-    launchagent_apps = launchagent_referenced_app_paths()
+    launchagent_apps, launchd_bundle_ids = launchd_referenced_apps()
+    tcc_bundle_ids, tcc_app_paths = (
+        tcc_granted_clients() if config.get("exclude_permission_apps", True) else (set(), set())
+    )
+    active_running_apps = running_app_paths(
+        timeout=min(COMMAND_TIMEOUT_SECONDS, max(0.1, deadline - now_fn()))
+    )
     app_usage = load_app_usage()
     cache = load_audit_cache()
     remaining = max(0.0, deadline - now_fn())
@@ -315,7 +485,16 @@ def get_stale_apps(now_fn=time.monotonic):
         if ".Trash" in app: continue
         if "localized" in app: continue 
         if "Xcode.app" in app: continue
-        if is_excluded_app(app, config, launchagent_apps): continue
+        if is_excluded_app(
+            app,
+            config,
+            launchagent_apps,
+            launchd_bundle_ids=launchd_bundle_ids,
+            tcc_bundle_ids=tcc_bundle_ids,
+            tcc_app_paths=tcc_app_paths,
+            running_apps=active_running_apps,
+        ):
+            continue
         
         last_used_days, date_str = last_used_by_app.get(app, (None, "Unknown"))
         if last_used_days is None:
