@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -514,6 +515,114 @@ class BatchDeleteAndPrivilegeTests(unittest.TestCase):
             self.assertEqual(status["failed"], 0)
 
 
+class SudoTouchIDTests(unittest.TestCase):
+    def test_sudo_touchid_enabled_follows_pam_includes_and_ignores_comments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pam_dir = Path(tmp)
+            (pam_dir / "sudo").write_text(
+                "# sudo\nauth include sudo_local\nauth required pam_opendirectory.so\n",
+                encoding="utf-8",
+            )
+            (pam_dir / "sudo_local").write_text(
+                "# auth sufficient pam_tid.so\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(maintenance_core.sudo_touchid_enabled(pam_dir=str(pam_dir)))
+
+            (pam_dir / "sudo_local").write_text(
+                "auth sufficient pam_tid.so\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(maintenance_core.sudo_touchid_enabled(pam_dir=str(pam_dir)))
+
+    def test_sudo_touchid_enabled_handles_cycles_and_watchid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pam_dir = Path(tmp)
+            (pam_dir / "sudo").write_text("auth include a\n", encoding="utf-8")
+            (pam_dir / "a").write_text("auth include sudo\n", encoding="utf-8")
+            self.assertFalse(maintenance_core.sudo_touchid_enabled(pam_dir=str(pam_dir)))
+
+            (pam_dir / "a").write_text("auth sufficient /usr/local/lib/pam/pam_watchid.so\n", encoding="utf-8")
+            self.assertTrue(maintenance_core.sudo_touchid_enabled(pam_dir=str(pam_dir)))
+
+    def test_trash_pairs_with_sudo_touchid_strips_askpass_and_detaches_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pam_dir = Path(tmp)
+            (pam_dir / "sudo").write_text("auth sufficient pam_tid.so\n", encoding="utf-8")
+            calls = []
+
+            def fake_runner(argv, **kwargs):
+                calls.append((argv, kwargs))
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=f"{maintenance_core.SUDO_AUTH_MARKER}\n",
+                    stderr="",
+                )
+
+            with patch.dict(os.environ, {"SUDO_ASKPASS": "/tmp/fake-askpass"}, clear=False):
+                auth_ok, rc, err = maintenance_core.trash_pairs_with_sudo_touchid(
+                    [("/Applications/Sample App.app", "/tmp/Trash/Sample App.app")],
+                    runner=fake_runner,
+                    pam_dir=str(pam_dir),
+                )
+
+            self.assertTrue(auth_ok)
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertEqual(len(calls), 1)
+            argv, kwargs = calls[0]
+            self.assertEqual(argv[0], "/usr/bin/sudo")
+            self.assertNotIn("-A", argv)
+            self.assertEqual(argv[-2:], ["/Applications/Sample App.app", "/tmp/Trash/Sample App.app"])
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertNotIn("SUDO_ASKPASS", kwargs["env"])
+
+    def test_trash_with_admin_mv_prefers_touchid_sudo_and_skips_osascript_when_auth_succeeds(self):
+        with (
+            patch.object(maintenance_core, "trash_pairs_with_sudo_touchid", return_value=(True, 0, "")) as sudo_mock,
+            patch.object(maintenance_core, "run_osascript") as osa_mock,
+        ):
+            ok = maintenance_core.trash_with_admin_mv("/Applications/Demo.app", "/tmp/Trash/Demo.app")
+
+        self.assertTrue(ok)
+        sudo_mock.assert_called_once_with([("/Applications/Demo.app", "/tmp/Trash/Demo.app")])
+        osa_mock.assert_not_called()
+
+    def test_trash_with_admin_mv_does_not_reprompt_when_touchid_auth_ok_but_mv_fails(self):
+        with (
+            patch.object(maintenance_core, "trash_pairs_with_sudo_touchid", return_value=(True, 1, "Operation not permitted")),
+            patch.object(maintenance_core, "run_osascript") as osa_mock,
+            patch.object(maintenance_core, "log"),
+        ):
+            ok = maintenance_core.trash_with_admin_mv("/Applications/Protected.app", "/tmp/Trash/Protected.app")
+
+        self.assertFalse(ok)
+        osa_mock.assert_not_called()
+
+    def test_trash_batch_with_admin_mv_falls_back_to_osascript_when_touchid_auth_not_completed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "RootApp.app"
+            dest = root / "Trash" / "RootApp.app"
+            app.mkdir()
+            dest.parent.mkdir()
+
+            def fake_osascript(_script, _args):
+                shutil.move(str(app), str(dest))
+                return subprocess.CompletedProcess(["osascript"], 0, stdout="true\n", stderr="")
+
+            with (
+                patch.object(maintenance_core, "trash_pairs_with_sudo_touchid", return_value=(False, 1, "a terminal is required")),
+                patch.object(maintenance_core, "run_osascript", side_effect=fake_osascript) as osa_mock,
+            ):
+                outcomes = maintenance_core.trash_batch_with_admin_mv([(str(app), str(dest))])
+
+            self.assertEqual(outcomes, {str(app): True})
+            osa_mock.assert_called_once()
+
+
 class SwiftHelperContractTests(unittest.TestCase):
     def test_prompt_swift_exposes_idle_state_batch_trash_and_batch_review_without_finder_applescript(self):
         text = (ROOT / "prompt.swift").read_text(encoding="utf-8")
@@ -525,6 +634,17 @@ class SwiftHelperContractTests(unittest.TestCase):
         self.assertIn("fm.trashItem(at:", text)
         self.assertIn("class BatchReviewApp", text)
         self.assertNotIn('tell application "Finder"', text)
+
+    def test_prompt_swift_uses_sudo_touchid_with_applescript_fallback(self):
+        text = (ROOT / "prompt.swift").read_text(encoding="utf-8")
+        self.assertIn("import LocalAuthentication", text)
+        self.assertIn("func sudoTouchIDConfigured(", text)
+        self.assertIn("func biometricOrCompanionAuthAvailable(", text)
+        self.assertIn("POSIX_SPAWN_SETSID", text)
+        self.assertIn("func runBatchMoveWithSudoTouchID(", text)
+        self.assertIn('executable: "/usr/bin/sudo"', text)
+        self.assertIn("if !sudoAttempt.authSucceeded {", text)
+        self.assertIn("with administrator privileges", text)
 
 
 if __name__ == "__main__":

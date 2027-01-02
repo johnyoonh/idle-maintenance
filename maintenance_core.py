@@ -312,7 +312,99 @@ def run_osascript(script, args):
         text=True,
     )
 
+SUDO_AUTH_MARKER = "__IDLE_MAINT_AUTH_OK__"
+
+
+def _pam_service_enables_touchid(service_name, pam_dir, visited):
+    if service_name in visited:
+        return False
+    visited.add(service_name)
+    pam_path = os.path.join(pam_dir, service_name)
+    try:
+        with open(pam_path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return False
+    for raw_line in lines:
+        trimmed = raw_line.strip()
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        tokens = trimmed.split()
+        if len(tokens) < 3:
+            continue
+        facility = tokens[0].lower()
+        if facility not in {"auth", "-auth"}:
+            continue
+        control = tokens[1].lower()
+        module = tokens[2]
+        if control == "include":
+            if _pam_service_enables_touchid(module, pam_dir, visited):
+                return True
+            continue
+        module_base = os.path.basename(module).lower()
+        if module_base.startswith("pam_tid.so") or module_base.startswith("pam_watchid.so"):
+            return True
+    return False
+
+
+def sudo_touchid_enabled(pam_dir="/etc/pam.d"):
+    """Return True when macOS PAM enables Touch ID or Apple Watch auth for sudo."""
+    return _pam_service_enables_touchid("sudo", pam_dir, set())
+
+
+def trash_pairs_with_sudo_touchid(
+    pairs,
+    *,
+    runner=subprocess.run,
+    pam_dir="/etc/pam.d",
+    timeout=120,
+):
+    """Attempt privileged moves via sudo (using pam_tid.so Touch ID) without a TTY.
+
+    Returns (auth_succeeded, returncode, error_message). When auth_succeeded is
+    False, callers should fall back to the macOS password dialog.
+    """
+    if not pairs or not sudo_touchid_enabled(pam_dir=pam_dir):
+        return False, -1, ""
+    script = (
+        f"printf '{SUDO_AUTH_MARKER}\\n'\n"
+        "rc=0\n"
+        'while [ "$#" -ge 2 ]; do\n'
+        '  /bin/mkdir -p -- "$(/usr/bin/dirname -- "$2")" && /bin/mv -- "$1" "$2" || rc=1\n'
+        "  shift 2\n"
+        "done\n"
+        'exit "$rc"\n'
+    )
+    argv = ["/usr/bin/sudo", "--", "/bin/sh", "-c", script, "_"]
+    for app_path, dest_path in pairs:
+        argv.extend([app_path, dest_path])
+    env = {key: value for key, value in os.environ.items() if key != "SUDO_ASKPASS"}
+    try:
+        result = runner(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            start_new_session=True,
+            env=env,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, -1, str(exc)
+    auth_succeeded = SUDO_AUTH_MARKER in (result.stdout or "")
+    details = (result.stderr or "").strip()
+    return auth_succeeded, int(result.returncode), details
+
+
 def trash_with_admin_mv(app_path, dest_path):
+    auth_ok, rc, details = trash_pairs_with_sudo_touchid([(app_path, dest_path)])
+    if auth_ok:
+        if rc == 0 or ((not os.path.exists(app_path)) and os.path.exists(dest_path)):
+            return True
+        log(f"Admin move via Touch ID sudo failed to trash {app_path}: {details}")
+        return False
+
     script = '''
 on run argv
     set appPath to item 1 of argv
@@ -350,22 +442,27 @@ def trash_batch_with_admin_mv(pairs):
     """Fallback single batched privileged move when the native Swift helper is unavailable."""
     if not pairs:
         return {}
-    trash_dir = os.path.expanduser("~/.Trash")
-    commands = [f"mkdir -p {shlex.quote(trash_dir)}"]
-    for app_path, dest_path in pairs:
-        commands.append(f"mv -- {shlex.quote(app_path)} {shlex.quote(dest_path)}")
-    shell_command = " && ".join(commands)
-    script = '''
+    auth_ok, rc, details = trash_pairs_with_sudo_touchid(pairs)
+    if auth_ok:
+        if rc != 0:
+            log(f"Batched admin move via Touch ID sudo had failures for {len(pairs)} app(s): {details}")
+    else:
+        trash_dir = os.path.expanduser("~/.Trash")
+        commands = [f"mkdir -p {shlex.quote(trash_dir)}"]
+        for app_path, dest_path in pairs:
+            commands.append(f"mv -- {shlex.quote(app_path)} {shlex.quote(dest_path)}")
+        shell_command = " && ".join(commands)
+        script = '''
 on run argv
     set shellCommand to item 1 of argv
     do shell script shellCommand with administrator privileges
     return "true"
 end run
 '''
-    result = run_osascript(script, [shell_command])
-    if result.returncode != 0 or "true" not in result.stdout.lower():
-        details = (result.stderr or result.stdout).strip()
-        log(f"Batched admin move failed for {len(pairs)} app(s): {details}")
+        result = run_osascript(script, [shell_command])
+        if result.returncode != 0 or "true" not in result.stdout.lower():
+            details = (result.stderr or result.stdout).strip()
+            log(f"Batched admin move failed for {len(pairs)} app(s): {details}")
     outcomes = {}
     for app_path, dest_path in pairs:
         outcomes[app_path] = (not os.path.exists(app_path)) and os.path.exists(dest_path)

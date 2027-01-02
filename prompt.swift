@@ -1,9 +1,11 @@
 #!/usr/bin/env swift
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
+import LocalAuthentication
 
 struct PromptAction {
     let title: String
@@ -809,6 +811,173 @@ func uniqueTrashDestination(for appPath: String, requestedDest: String?) -> Stri
     return candidate
 }
 
+let sudoAuthMarker = "__IDLE_MAINT_AUTH_OK__"
+
+func pamFileEnablesTouchID(
+    _ serviceName: String,
+    pamDir: String = "/etc/pam.d",
+    visited: inout Set<String>
+) -> Bool {
+    guard visited.insert(serviceName).inserted else { return false }
+    let path = (pamDir as NSString).appendingPathComponent(serviceName)
+    guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
+        return false
+    }
+    for rawLine in content.components(separatedBy: .newlines) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard tokens.count >= 3 else { continue }
+        let facility = tokens[0].lowercased()
+        guard facility == "auth" || facility == "-auth" else { continue }
+        let control = tokens[1].lowercased()
+        let module = tokens[2]
+        if control == "include" {
+            if pamFileEnablesTouchID(module, pamDir: pamDir, visited: &visited) {
+                return true
+            }
+            continue
+        }
+        let moduleBase = URL(fileURLWithPath: module).lastPathComponent.lowercased()
+        if moduleBase.hasPrefix("pam_tid.so") || moduleBase.hasPrefix("pam_watchid.so") {
+            return true
+        }
+    }
+    return false
+}
+
+func sudoTouchIDConfigured(pamDir: String = "/etc/pam.d") -> Bool {
+    var visited = Set<String>()
+    return pamFileEnablesTouchID("sudo", pamDir: pamDir, visited: &visited)
+}
+
+func biometricOrCompanionAuthAvailable() -> Bool {
+    let context = LAContext()
+    var error: NSError?
+    if #available(macOS 15.0, *) {
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometricsOrCompanion, error: &error) {
+            return true
+        }
+    } else {
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometricsOrWatch, error: &error) {
+            return true
+        }
+    }
+    error = nil
+    return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+}
+
+func runDetachedProcess(executable: String, arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+    var stdoutPipe: [Int32] = [0, 0]
+    var stderrPipe: [Int32] = [0, 0]
+    guard pipe(&stdoutPipe) == 0 else {
+        return (-1, "", "failed to create stdout pipe")
+    }
+    guard pipe(&stderrPipe) == 0 else {
+        close(stdoutPipe[0])
+        close(stdoutPipe[1])
+        return (-1, "", "failed to create stderr pipe")
+    }
+    let devNull = open("/dev/null", O_RDONLY)
+    if devNull < 0 {
+        close(stdoutPipe[0])
+        close(stdoutPipe[1])
+        close(stderrPipe[0])
+        close(stderrPipe[1])
+        return (-1, "", "failed to open /dev/null")
+    }
+
+    var fileActions: posix_spawn_file_actions_t?
+    posix_spawn_file_actions_init(&fileActions)
+    posix_spawn_file_actions_adddup2(&fileActions, devNull, STDIN_FILENO)
+    posix_spawn_file_actions_adddup2(&fileActions, stdoutPipe[1], STDOUT_FILENO)
+    posix_spawn_file_actions_adddup2(&fileActions, stderrPipe[1], STDERR_FILENO)
+    posix_spawn_file_actions_addclose(&fileActions, devNull)
+    posix_spawn_file_actions_addclose(&fileActions, stdoutPipe[0])
+    posix_spawn_file_actions_addclose(&fileActions, stdoutPipe[1])
+    posix_spawn_file_actions_addclose(&fileActions, stderrPipe[0])
+    posix_spawn_file_actions_addclose(&fileActions, stderrPipe[1])
+
+    var spawnAttr: posix_spawnattr_t?
+    posix_spawnattr_init(&spawnAttr)
+    posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_SETSID))
+
+    let fullArgs = [executable] + arguments
+    let cArgs: [UnsafeMutablePointer<CChar>?] = fullArgs.map { strdup($0) } + [nil]
+    let envEntries: [String] = ProcessInfo.processInfo.environment
+        .filter { $0.key != "SUDO_ASKPASS" }
+        .map { "\($0.key)=\($0.value)" }
+    let cEnv: [UnsafeMutablePointer<CChar>?] = envEntries.map { strdup($0) } + [nil]
+
+    var pid: pid_t = 0
+    let spawnResult = posix_spawn(&pid, executable, &fileActions, &spawnAttr, cArgs, cEnv)
+
+    posix_spawn_file_actions_destroy(&fileActions)
+    posix_spawnattr_destroy(&spawnAttr)
+    for ptr in cArgs { if let p = ptr { free(p) } }
+    for ptr in cEnv { if let p = ptr { free(p) } }
+    close(devNull)
+    close(stdoutPipe[1])
+    close(stderrPipe[1])
+
+    guard spawnResult == 0 else {
+        close(stdoutPipe[0])
+        close(stderrPipe[0])
+        return (-1, "", "posix_spawn failed with error \(spawnResult)")
+    }
+
+    let stdoutHandle = FileHandle(fileDescriptor: stdoutPipe[0], closeOnDealloc: true)
+    let stderrHandle = FileHandle(fileDescriptor: stderrPipe[0], closeOnDealloc: true)
+    var stdoutData = Data()
+    var stderrData = Data()
+    let group = DispatchGroup()
+
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        stdoutData = stdoutHandle.readDataToEndOfFile()
+        group.leave()
+    }
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        stderrData = stderrHandle.readDataToEndOfFile()
+        group.leave()
+    }
+    group.wait()
+
+    var status: Int32 = 0
+    while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+    let exitCode: Int32 = ((status & 0x7f) == 0) ? ((status >> 8) & 0xff) : -1
+    let stdoutText = String(data: stdoutData, encoding: .utf8) ?? ""
+    let stderrText = String(data: stderrData, encoding: .utf8) ?? ""
+    return (exitCode, stdoutText, stderrText)
+}
+
+func runBatchMoveWithSudoTouchID(
+    pairs: [(appPath: String, destPath: String)]
+) -> (authSucceeded: Bool, exitCode: Int32, errorMessage: String) {
+    guard sudoTouchIDConfigured() && biometricOrCompanionAuthAvailable() else {
+        return (false, -1, "")
+    }
+    let script = """
+    printf '\(sudoAuthMarker)\\n'
+    rc=0
+    while [ "$#" -ge 2 ]; do
+      /bin/mkdir -p -- "$(/usr/bin/dirname -- "$2")" && /bin/mv -- "$1" "$2" || rc=1
+      shift 2
+    done
+    exit "$rc"
+    """
+    var args: [String] = ["--", "/bin/sh", "-c", script, "_"]
+    for pair in pairs {
+        args.append(pair.appPath)
+        args.append(pair.destPath)
+    }
+    let result = runDetachedProcess(executable: "/usr/bin/sudo", arguments: args)
+    let authSucceeded = result.stdout.contains(sudoAuthMarker)
+    let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+    return (authSucceeded, result.exitCode, err)
+}
+
 func runBatchTrashCommand() -> Never {
     let inputData = FileHandle.standardInput.readDataToEndOfFile()
     guard let requests = try? JSONDecoder().decode([BatchTrashRequestItem].self, from: inputData) else {
@@ -849,17 +1018,25 @@ func runBatchTrashCommand() -> Never {
     }
 
     if !needsAdmin.isEmpty {
-        let trashDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path
-        var commands: [String] = ["mkdir -p \(shellSingleQuote(trashDir))"]
-        for pair in needsAdmin {
-            commands.append("mv -- \(shellSingleQuote(pair.appPath)) \(shellSingleQuote(pair.destPath))")
+        let sudoAttempt = runBatchMoveWithSudoTouchID(pairs: needsAdmin)
+        var errorMessage = sudoAttempt.errorMessage
+
+        if !sudoAttempt.authSucceeded {
+            let remaining = needsAdmin.filter { fm.fileExists(atPath: $0.appPath) }
+            if !remaining.isEmpty {
+                let trashDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path
+                var commands: [String] = ["mkdir -p \(shellSingleQuote(trashDir))"]
+                for pair in remaining {
+                    commands.append("mv -- \(shellSingleQuote(pair.appPath)) \(shellSingleQuote(pair.destPath))")
+                }
+                let shellCmd = commands.joined(separator: " && ")
+                let scriptSource = "do shell script \(appleScriptStringLiteral(shellCmd)) with administrator privileges"
+                var scriptError: NSDictionary?
+                let appleScript = NSAppleScript(source: scriptSource)
+                _ = appleScript?.executeAndReturnError(&scriptError)
+                errorMessage = (scriptError?[NSAppleScript.errorMessage] as? String) ?? ""
+            }
         }
-        let shellCmd = commands.joined(separator: " && ")
-        let scriptSource = "do shell script \(appleScriptStringLiteral(shellCmd)) with administrator privileges"
-        var scriptError: NSDictionary?
-        let appleScript = NSAppleScript(source: scriptSource)
-        _ = appleScript?.executeAndReturnError(&scriptError)
-        let errorMessage = (scriptError?[NSAppleScript.errorMessage] as? String) ?? ""
 
         for pair in needsAdmin {
             let moved = !fm.fileExists(atPath: pair.appPath) && fm.fileExists(atPath: pair.destPath)
