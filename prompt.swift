@@ -7,11 +7,26 @@ import IOKit
 import IOKit.pwr_mgt
 import LocalAuthentication
 
+func formatHourDuration(_ hours: Double) -> String {
+    if hours >= 24, hours.truncatingRemainder(dividingBy: 24) == 0 {
+        let days = Int(hours / 24)
+        return days == 1 ? "1 day" : "\(days) days"
+    }
+    let value = Int(hours.rounded())
+    return value == 1 ? "1 hour" : "\(value) hours"
+}
+
+func formatDayDuration(_ days: Double) -> String {
+    let value = Int(days.rounded())
+    return value == 1 ? "1 day" : "\(value) days"
+}
+
 struct PromptAction {
     let title: String
     let key: String
     let result: String
     let confirmation: String?
+    let toolTip: String
 }
 
 enum ReviewState: Equatable {
@@ -36,9 +51,39 @@ struct ReviewPayload: Decodable {
 
 final class ActionButton: NSButton {
     var result = ""
+    var hoverDescription = ""
+    var onHoverChange: ((String?) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        if !hoverDescription.isEmpty {
+            onHoverChange?(hoverDescription)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChange?(nil)
     }
 }
 
@@ -88,6 +133,7 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var deleteEnabled = true
     var statusItem: NSStatusItem?
     var feedbackLabel: NSTextField?
+    var persistentFeedbackText = ""
     var didFinish = false
     var reviewState: ReviewState = .loading
     var transitionGeneration = 0
@@ -118,42 +164,106 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func duration(hours: Double) -> String {
-        if hours >= 24, hours.truncatingRemainder(dividingBy: 24) == 0 {
-            let days = Int(hours / 24)
-            return days == 1 ? "1 day" : "\(days) days"
-        }
-        let value = Int(hours.rounded())
-        return value == 1 ? "1 hour" : "\(value) hours"
+        formatHourDuration(hours)
     }
 
     func dayDuration(_ days: Double) -> String {
-        let value = Int(days.rounded())
-        return value == 1 ? "1 day" : "\(value) days"
+        formatDayDuration(days)
+    }
+
+    func setPersistentFeedback(_ text: String) {
+        persistentFeedbackText = text
+        feedbackLabel?.stringValue = text
     }
 
     func actions() -> [PromptAction] {
+        let snoozeText = duration(hours: snoozeHours)
+        let keepText = dayDuration(keepDays)
         if mode != "process" {
             return [
-                PromptAction(title: "S. Snooze \(duration(hours: snoozeHours))", key: "s", result: "SNOOZE", confirmation: nil),
-                PromptAction(title: "T. Move to Trash", key: "t", result: "DELETE", confirmation: "Move this application to Trash?"),
-                PromptAction(title: "O. Open", key: "o", result: "TRY", confirmation: nil),
-                PromptAction(title: "K. Keep \(dayDuration(keepDays))", key: "k", result: "KEEP", confirmation: nil),
+                PromptAction(
+                    title: "S. Snooze \(snoozeText)",
+                    key: "s",
+                    result: "SNOOZE",
+                    confirmation: nil,
+                    toolTip: "Ask again after \(snoozeText) without marking this app as kept (the snooze delay stays fixed)."
+                ),
+                PromptAction(
+                    title: "T. Move to Trash",
+                    key: "t",
+                    result: "DELETE",
+                    confirmation: "Move this application to Trash?",
+                    toolTip: deleteEnabled
+                        ? "Queue this application to move to Trash with restore-source tracking and a deletion ledger entry."
+                        : "Move to Trash is disabled because no restore source is known for this application."
+                ),
+                PromptAction(
+                    title: "O. Open",
+                    key: "o",
+                    result: "TRY",
+                    confirmation: nil,
+                    toolTip: "Launch this application now to inspect it without closing this review window."
+                ),
+                PromptAction(
+                    title: "K. Keep \(keepText)",
+                    key: "k",
+                    result: "KEEP",
+                    confirmation: nil,
+                    toolTip: "Mark this app as intentionally kept and hide it for \(keepText). Each future Keep doubles the quiet period (up to 365 days)."
+                ),
             ]
         }
+        let snoozeProcessAction = PromptAction(
+            title: "S. Snooze \(snoozeText)",
+            key: "s",
+            result: "SNOOZE",
+            confirmation: nil,
+            toolTip: "Pause alerts for this process for \(snoozeText) without marking it as expected (asks again after the same interval)."
+        )
+        let stopProcessAction = PromptAction(
+            title: "Q. Stop",
+            key: "q",
+            result: "GRACEFUL_QUIT",
+            confirmation: "Stop this process gracefully?",
+            toolTip: "Verify the exact same process is still running, then send a graceful stop signal (SIGTERM; no force-kill)."
+        )
+        let copyPromptAction = PromptAction(
+            title: "C. Copy Prompt",
+            key: "c",
+            result: "COPY",
+            confirmation: nil,
+            toolTip: copyText.isEmpty
+                ? "No investigation prompt is available for this process."
+                : "Copy the read-only investigation prompt to your clipboard without closing this window."
+        )
+        let investigateAction = PromptAction(
+            title: "I. Investigate",
+            key: "i",
+            result: "INVESTIGATE",
+            confirmation: nil,
+            toolTip: "Copy the investigation prompt and open a Codex investigation tab in your terminal."
+        )
+        let leaveProcessAction = PromptAction(
+            title: "L. Leave \(keepText)",
+            key: "l",
+            result: "KEEP",
+            confirmation: nil,
+            toolTip: "Mark this process family as expected/allowed for \(keepText). Each future Leave doubles the quiet period (up to 60 days)."
+        )
         if policy == "graceful-quit" {
             return [
-                PromptAction(title: "S. Snooze \(duration(hours: snoozeHours))", key: "s", result: "SNOOZE", confirmation: nil),
-                PromptAction(title: "Q. Stop", key: "q", result: "GRACEFUL_QUIT", confirmation: "Stop this process gracefully?"),
-                PromptAction(title: "C. Copy Prompt", key: "c", result: "COPY", confirmation: nil),
-                PromptAction(title: "I. Investigate", key: "i", result: "INVESTIGATE", confirmation: nil),
-                PromptAction(title: "L. Leave \(dayDuration(keepDays))", key: "l", result: "KEEP", confirmation: nil),
+                snoozeProcessAction,
+                stopProcessAction,
+                copyPromptAction,
+                investigateAction,
+                leaveProcessAction,
             ]
         }
         return [
-            PromptAction(title: "S. Snooze \(duration(hours: snoozeHours))", key: "s", result: "SNOOZE", confirmation: nil),
-            PromptAction(title: "C. Copy Prompt", key: "c", result: "COPY", confirmation: nil),
-            PromptAction(title: "I. Investigate", key: "i", result: "INVESTIGATE", confirmation: nil),
-            PromptAction(title: "L. Leave \(dayDuration(keepDays))", key: "l", result: "KEEP", confirmation: nil),
+            snoozeProcessAction,
+            copyPromptAction,
+            investigateAction,
+            leaveProcessAction,
         ]
     }
 
@@ -182,6 +292,7 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let item = menu.addItem(withTitle: action.title, action: #selector(onMenuAction(_:)), keyEquivalent: action.key)
             item.target = self
             item.representedObject = action.result
+            item.toolTip = action.toolTip
             if action.result == "DELETE" { item.isEnabled = deleteEnabled }
             if action.result == "COPY" { item.isEnabled = !copyText.isEmpty }
         }
@@ -360,13 +471,15 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let feedback = NSTextField(labelWithString: "")
         feedback.font = .systemFont(ofSize: 11, weight: .medium)
         feedback.alignment = .center
+        feedback.lineBreakMode = .byTruncatingTail
         feedback.frame = NSRect(x: 24, y: 92, width: 592, height: 18)
         content.addSubview(feedback)
         feedbackLabel = feedback
+        persistentFeedbackText = ""
 
         let helpText = mode == "process"
-            ? "Use a highlighted letter; C copies without closing; Escape ends this review run."
-            : "Use a highlighted letter; Escape ends this review run."
+            ? "Hover a button for details • Use a highlighted letter; C copies without closing; Escape closes."
+            : "Hover a button for details • Use a highlighted letter; Escape closes."
         let help = NSTextField(labelWithString: helpText)
         help.font = .systemFont(ofSize: 11)
         help.alignment = .center
@@ -381,6 +494,12 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let button = ActionButton(title: action.title, target: self, action: #selector(onButton(_:)))
             button.frame = NSRect(x: 24 + CGFloat(index) * (width + spacing), y: 25, width: width, height: 34)
             button.result = action.result
+            button.toolTip = action.toolTip
+            button.hoverDescription = action.toolTip
+            button.onHoverChange = { [weak self] text in
+                guard let self = self, self.reviewState == .reviewing else { return }
+                self.feedbackLabel?.stringValue = text ?? self.persistentFeedbackText
+            }
             if action.result == "DELETE" { button.isEnabled = deleteEnabled }
             if action.result == "COPY" { button.isEnabled = !copyText.isEmpty }
             content.addSubview(button)
@@ -464,15 +583,15 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func copyInvestigationPrompt() {
         guard !copyText.isEmpty else {
-            feedbackLabel?.stringValue = "No investigation prompt is available."
+            setPersistentFeedback("No investigation prompt is available.")
             return
         }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         if pasteboard.setString(copyText, forType: .string) {
-            feedbackLabel?.stringValue = "Copied the Investigate prompt."
+            setPersistentFeedback("Copied the Investigate prompt.")
         } else {
-            feedbackLabel?.stringValue = "Could not copy the Investigate prompt."
+            setPersistentFeedback("Could not copy the Investigate prompt.")
         }
     }
 
@@ -481,9 +600,9 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         canCloseOnUnfocus = false
         let opened = NSWorkspace.shared.open(URL(fileURLWithPath: itemPath))
         if opened {
-            feedbackLabel?.stringValue = "Opened—choose Keep, Snooze, or Move to Trash."
+            setPersistentFeedback("Opened—choose Keep, Snooze, or Move to Trash.")
         } else {
-            feedbackLabel?.stringValue = "Could not open this application; choose Keep, Snooze, or Move to Trash."
+            setPersistentFeedback("Could not open this application; choose Keep, Snooze, or Move to Trash.")
             canCloseOnUnfocus = true
         }
     }
@@ -1076,6 +1195,7 @@ func runBatchTrashCommand() -> Never {
 final class BatchAppRowView: NSView {
     let rowIndex: Int
     let item: BatchReviewItem
+    let defaultSnoozeHours: Double
     var onSelectRow: ((Int) -> Void)?
     var onDecisionChanged: ((Int, String?) -> Void)?
     var onOpenApp: ((Int) -> Void)?
@@ -1085,9 +1205,10 @@ final class BatchAppRowView: NSView {
     private let statePill = NSTextField(labelWithString: "")
     private var currentDecision: String?
 
-    init(frame: NSRect, index: Int, item: BatchReviewItem) {
+    init(frame: NSRect, index: Int, item: BatchReviewItem, defaultSnoozeHours: Double = 720) {
         self.rowIndex = index
         self.item = item
+        self.defaultSnoozeHours = defaultSnoozeHours
         super.init(frame: frame)
         setupView()
     }
@@ -1165,16 +1286,33 @@ final class BatchAppRowView: NSView {
         let openBtn = NSButton(title: "Open", target: self, action: #selector(onOpenClicked))
         openBtn.bezelStyle = .rounded
         openBtn.controlSize = .small
+        openBtn.toolTip = "Launch \(item.name) now to inspect it without closing this review window."
         openBtn.frame = NSRect(x: bounds.width - 310, y: 24, width: 52, height: 24)
         openBtn.autoresizingMask = [.minXMargin]
         addSubview(openBtn)
 
         let keepDaysVal = Int((item.keepDays ?? 60).rounded())
+        let keepText = formatDayDuration(item.keepDays ?? 60)
+        let snoozeText = formatHourDuration(item.snoozeHours ?? defaultSnoozeHours)
         segmented.segmentCount = 3
         segmented.trackingMode = .selectOne
         segmented.setLabel("K Keep (\(keepDaysVal)d)", forSegment: 0)
         segmented.setLabel("S Snooze", forSegment: 1)
         segmented.setLabel("T Trash", forSegment: 2)
+        segmented.setToolTip(
+            "Mark \(item.name) as intentionally kept and hide it for \(keepText). Each future Keep doubles the quiet period (up to 365 days).",
+            forSegment: 0
+        )
+        segmented.setToolTip(
+            "Ask again after \(snoozeText) without marking \(item.name) as kept (the snooze delay stays fixed).",
+            forSegment: 1
+        )
+        segmented.setToolTip(
+            deleteEnabled
+                ? "Queue \(item.name) to move to Trash when you click Apply (with restore-source tracking and deletion ledger)."
+                : "Move to Trash is disabled for \(item.name) because no restore source is known.",
+            forSegment: 2
+        )
         segmented.setEnabled(deleteEnabled, forSegment: 2)
         segmented.setWidth(92, forSegment: 0)
         segmented.setWidth(74, forSegment: 1)
@@ -1382,13 +1520,16 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let docView = NSView(frame: NSRect(x: 0, y: 0, width: scroll.bounds.width, height: docHeight))
         docView.autoresizingMask = [.width]
 
+        let batchSnoozeHours = payload.snoozeHours ?? 720
+        let batchSnoozeText = formatHourDuration(batchSnoozeHours)
         rowViews.removeAll()
         for (index, item) in payload.items.enumerated() {
             let y = docHeight - CGFloat(index + 1) * rowHeight - 4
             let row = BatchAppRowView(
                 frame: NSRect(x: 0, y: y, width: docView.bounds.width, height: rowHeight),
                 index: index,
-                item: item
+                item: item,
+                defaultSnoozeHours: batchSnoozeHours
             )
             row.autoresizingMask = [.width, .minYMargin]
             row.onSelectRow = { [weak self] idx in
@@ -1416,18 +1557,21 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let snoozeRest = NSButton(title: "Snooze Rest", target: self, action: #selector(onSnoozeRest))
         snoozeRest.bezelStyle = .rounded
+        snoozeRest.toolTip = "Mark all untouched apps as Snooze: ask again after \(batchSnoozeText) without marking them as kept."
         snoozeRest.frame = NSRect(x: bounds.width - 420, y: 18, width: 102, height: 30)
         snoozeRest.autoresizingMask = [.minXMargin, .maxYMargin]
         content.addSubview(snoozeRest)
 
         let keepRest = NSButton(title: "Keep Rest", target: self, action: #selector(onKeepRest))
         keepRest.bezelStyle = .rounded
+        keepRest.toolTip = "Mark all untouched apps as intentionally kept (each Keep doubles the quiet period, up to 365 days)."
         keepRest.frame = NSRect(x: bounds.width - 310, y: 18, width: 90, height: 30)
         keepRest.autoresizingMask = [.minXMargin, .maxYMargin]
         content.addSubview(keepRest)
 
         let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(onCancel))
         cancelBtn.bezelStyle = .rounded
+        cancelBtn.toolTip = "Close this review window without saving or applying any decisions."
         cancelBtn.frame = NSRect(x: bounds.width - 212, y: 18, width: 80, height: 30)
         cancelBtn.autoresizingMask = [.minXMargin, .maxYMargin]
         content.addSubview(cancelBtn)
@@ -1435,6 +1579,7 @@ final class BatchReviewApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let applyBtn = NSButton(title: "Apply", target: self, action: #selector(onApply))
         applyBtn.bezelStyle = .rounded
         applyBtn.keyEquivalent = "\r"
+        applyBtn.toolTip = "Save all Keep and Snooze choices and queue any Trash selections as a single batch."
         applyBtn.frame = NSRect(x: bounds.width - 124, y: 18, width: 104, height: 30)
         applyBtn.autoresizingMask = [.minXMargin, .maxYMargin]
         content.addSubview(applyBtn)

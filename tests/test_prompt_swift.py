@@ -67,9 +67,22 @@ class PromptSwiftTests(unittest.TestCase):
 
     def test_graceful_stop_action_confirms_sigterm_stop(self):
         text = (ROOT / "prompt.swift").read_text(encoding="utf-8")
-        self.assertIn('PromptAction(title: "Q. Stop", key: "q", result: "GRACEFUL_QUIT", confirmation: "Stop this process gracefully?")', text)
+        self.assertIn('title: "Q. Stop"', text)
+        self.assertIn('result: "GRACEFUL_QUIT"', text)
+        self.assertIn('confirmation: "Stop this process gracefully?"', text)
         self.assertIn("graceful stop signal (SIGTERM)", text)
         self.assertIn('"Stop Process"', text)
+
+    def test_review_buttons_provide_hover_tooltips(self):
+        text = (ROOT / "prompt.swift").read_text(encoding="utf-8")
+        self.assertIn("let toolTip: String", text)
+        self.assertIn("button.toolTip = action.toolTip", text)
+        self.assertIn("button.onHoverChange =", text)
+        self.assertIn("segmented.setToolTip(", text)
+        self.assertIn("snoozeRest.toolTip =", text)
+        self.assertIn("keepRest.toolTip =", text)
+        self.assertIn("applyBtn.toolTip =", text)
+        self.assertIn("cancelBtn.toolTip =", text)
 
 
 if __name__ == "__main__":
