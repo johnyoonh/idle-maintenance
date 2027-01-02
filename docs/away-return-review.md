@@ -76,7 +76,10 @@ The Hammerspoon coordinator asks wiki-automation for the highest-ranked TaskForg
 Examples include a tuition URL, a direct subscription-email or draft link, a Canvas course page, or a saved interview-preparation conversation. Public docs and tests use synthetic domains and profile names; real targets remain in the private vault.
 
 After an interactive app/process maintenance review, Idle Maintenance opens at
-most one shortcut provider per cooldown window. The return flow separately
+most one shortcut provider per cooldown window. When the stale Apple Shortcuts
+review provider runs to completion, Idle Maintenance suppresses the post-review
+follow-up windows (Hammerspoon ResumeRouter and Obsidian SRS) so no extra
+window opens after you finish selecting actions. Otherwise, the return flow
 activates Obsidian and invokes the plugin command
 `obsidian-spaced-repetition:srs-review-flashcards-in-note`, so the current page's
 cards are available immediately. Set `return_obsidian_command` or

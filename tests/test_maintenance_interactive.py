@@ -67,6 +67,67 @@ class MaintenanceInteractiveTests(unittest.TestCase):
 
         self.assertEqual(events, ["close", "activity"])
 
+    def test_main_records_suppress_return_windows_only_after_apple_shortcut_review(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            result_path = Path(directory) / "result.json"
+            with (
+                patch.dict(os.environ, {maintenance.RESULT_FILE_ENV: str(result_path)}),
+                patch.object(maintenance, "_run_app_review", return_value=True),
+                patch.object(maintenance, "close_review_session"),
+                patch.object(
+                    maintenance,
+                    "_finish_shortcut_review",
+                    return_value={"ok": True, "provider": "apple", "skipped": False},
+                ),
+                patch.object(maintenance, "_start_activity_intelligence"),
+                patch.object(maintenance.recommendations, "sync_recommendations"),
+            ):
+                self.assertIsNone(maintenance.main([]))
+
+            saved = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["shortcut_review_provider"], "apple")
+            self.assertTrue(saved["shortcut_review_completed"])
+            self.assertTrue(saved["suppress_return_windows"])
+
+            with (
+                patch.dict(os.environ, {maintenance.RESULT_FILE_ENV: str(result_path)}),
+                patch.object(maintenance, "_run_app_review", return_value=True),
+                patch.object(maintenance, "close_review_session"),
+                patch.object(
+                    maintenance,
+                    "_finish_shortcut_review",
+                    return_value={"ok": True, "provider": "keyboard", "skipped": False},
+                ),
+                patch.object(maintenance, "_start_activity_intelligence"),
+                patch.object(maintenance.recommendations, "sync_recommendations"),
+            ):
+                self.assertIsNone(maintenance.main([]))
+
+            saved = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["shortcut_review_provider"], "keyboard")
+            self.assertTrue(saved["shortcut_review_completed"])
+            self.assertFalse(saved["suppress_return_windows"])
+
+            with (
+                patch.dict(os.environ, {maintenance.RESULT_FILE_ENV: str(result_path)}),
+                patch.object(maintenance, "_run_app_review", return_value=True),
+                patch.object(maintenance, "close_review_session"),
+                patch.object(
+                    maintenance,
+                    "_finish_shortcut_review",
+                    return_value={"ok": True, "provider": "apple", "skipped": True, "reason": "no-candidates"},
+                ),
+                patch.object(maintenance, "_start_activity_intelligence"),
+                patch.object(maintenance.recommendations, "sync_recommendations"),
+            ):
+                self.assertIsNone(maintenance.main([]))
+
+            saved = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertFalse(saved["shortcut_review_completed"])
+            self.assertFalse(saved["suppress_return_windows"])
+
     def test_finish_shortcut_review_honors_disabled_config(self):
         with (
             patch.object(maintenance, "load_config", return_value={"show_shortcuts_on_finish": False}),

@@ -65,6 +65,12 @@ class PromptSwiftTests(unittest.TestCase):
         import idle_config
         self.assertFalse(idle_config.DEFAULT_CONFIG["close_on_unfocus"])
 
+    def test_graceful_stop_action_confirms_sigterm_stop(self):
+        text = (ROOT / "prompt.swift").read_text(encoding="utf-8")
+        self.assertIn('PromptAction(title: "Q. Stop", key: "q", result: "GRACEFUL_QUIT", confirmation: "Stop this process gracefully?")', text)
+        self.assertIn("graceful stop signal (SIGTERM)", text)
+        self.assertIn('"Stop Process"', text)
+
 
 if __name__ == "__main__":
     unittest.main()

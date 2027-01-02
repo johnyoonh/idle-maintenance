@@ -55,7 +55,7 @@ def process_headline(proc: dict[str, Any]) -> str:
     return "Resource-policy trigger • CPU sample 0.0%"
 
 
-def _process_detail(pr: Any, proc: dict[str, Any]) -> str:
+def _process_detail(pr: Any, proc: dict[str, Any], *, still_running: bool | None = None) -> str:
     cpu = ", ".join(f"{x:.1f}%" for x in _cpu_samples(proc))
     mem_mib = float(proc.get("memory_mib") or 0.0)
     mem_suffix = f" • Mem {mem_mib:.0f} MiB" if mem_mib > 0 else ""
@@ -75,6 +75,8 @@ def _process_detail(pr: Any, proc: dict[str, Any]) -> str:
     resource_triage = proc.get("resource_triage")
     if isinstance(resource_triage, dict):
         detail += f"\nTriage: {resource_triage.get('decision', 'review')} — {resource_triage.get('reason', '')}"
+    if still_running is False:
+        detail += "\nStatus: Process is no longer running (Stop unavailable)."
     return detail
 
 
@@ -88,13 +90,16 @@ def prompt_process(
     config: dict[str, Any] | None = None,
     pending: int = 0,
 ) -> str:
-    policy = pr.process_action_policy(proc)
+    if hasattr(pr, "effective_process_action_policy"):
+        policy, still_running = pr.effective_process_action_policy(proc)
+    else:
+        policy, still_running = pr.process_action_policy(proc), True
     payload = {
         "name": pr._display(proc),
         "path": proc.get("command") or proc.get("comm", ""),
         "closeOnUnfocus": False,
         "mode": "process",
-        "detail": _process_detail(pr, proc),
+        "detail": _process_detail(pr, proc, still_running=still_running),
         "snoozeHours": snooze_hours,
         "keepDays": keep_days,
         "policy": policy,

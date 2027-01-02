@@ -78,17 +78,19 @@ Use `maint status` or `maint status --json` to inspect launchd health, monitor h
 
 ## Process action policy
 
-Known Apple daemons and similar helpers expose only **Investigate**, **Snooze**, and **Leave** when they do reach review. Their deterministic guidance also supplies the likely role and default handling so the investigation begins from known context.
+Known core Apple daemons (`mds`, `mediaanalysisd`, `fileproviderd`, `backupd`, `WindowServer`, `WallpaperAgent`, and similar protected services) expose only **Investigate**, **Snooze**, and **Leave** when they do reach review. Unprofiled `/System/Library/` components remain review-only by default. Their deterministic guidance also supplies the likely role and default handling so the investigation begins from known context.
 
-The main Mail and Shortcuts application processes may expose **Quit App**. A quit action:
+Non-protected processes (third-party apps, user scripts, browser/app helpers, Mail, Shortcuts, Google Drive, and macOS wallpaper extensions) expose **Stop** (`Q`) when the sampled process instance is still running. If the process has already exited or its PID identity changed before presentation, **Stop** is omitted and the review notes that the process is no longer running.
+
+A stop action:
 
 1. re-reads the PID identity;
-2. refuses the action if the process instance changed;
+2. refuses the action if the process instance changed or reports if it already exited;
 3. sends `SIGTERM` once;
 4. waits for the configured grace period;
-5. reports whether the app exited or remained running.
+5. reports whether the process exited or remained running.
 
-There is no force-kill escalation. The monitor never terminates a process without a user selecting **Quit App**.
+There is no force-kill escalation. The monitor never terminates a process without a user selecting **Stop**.
 
 ## Safety boundary
 

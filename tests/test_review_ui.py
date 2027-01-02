@@ -241,6 +241,44 @@ class ReviewUiTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(call_order, ["close_session", "handle:INVESTIGATE"])
 
+    def test_prompt_process_exposes_stop_only_when_still_running(self):
+        proc = {
+            "pid": 42,
+            "cpu": 85.0,
+            "cpu_samples": [85.0],
+            "etime": "00:10:00",
+            "reason": "high CPU",
+            "command": "/usr/bin/python3 worker.py",
+            "comm": "/usr/bin/python3",
+        }
+        core = SimpleNamespace(BASE_DIR="/repo")
+
+        running_pr = SimpleNamespace(
+            ATTRIBUTION_NOTE="attribution note",
+            _display=lambda value: "python3 (/usr/bin/python3 worker.py)",
+            _known_context=lambda value: [],
+            effective_process_action_policy=lambda value: ("graceful-quit", True),
+            investigation_prompt=lambda core_value, value, config: "prompt",
+        )
+        with patch("review_ui.ask_review", return_value="GRACEFUL_QUIT") as ask:
+            result = review_ui.prompt_process(core, running_pr, proc, pending=1)
+        self.assertEqual(result, "GRACEFUL_QUIT")
+        self.assertEqual(ask.call_args.args[1]["policy"], "graceful-quit")
+        self.assertNotIn("no longer running", ask.call_args.args[1]["detail"])
+
+        stopped_pr = SimpleNamespace(
+            ATTRIBUTION_NOTE="attribution note",
+            _display=lambda value: "python3 (/usr/bin/python3 worker.py)",
+            _known_context=lambda value: [],
+            effective_process_action_policy=lambda value: ("review-only", False),
+            investigation_prompt=lambda core_value, value, config: "prompt",
+        )
+        with patch("review_ui.ask_review", return_value="GRACEFUL_QUIT") as ask:
+            result = review_ui.prompt_process(core, stopped_pr, proc, pending=1)
+        self.assertEqual(result, "QUIT")
+        self.assertEqual(ask.call_args.args[1]["policy"], "review-only")
+        self.assertIn("no longer running", ask.call_args.args[1]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

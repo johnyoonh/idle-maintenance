@@ -143,7 +143,7 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if policy == "graceful-quit" {
             return [
                 PromptAction(title: "S. Snooze \(duration(hours: snoozeHours))", key: "s", result: "SNOOZE", confirmation: nil),
-                PromptAction(title: "Q. Quit App", key: "q", result: "GRACEFUL_QUIT", confirmation: "Quit this app gracefully?"),
+                PromptAction(title: "Q. Stop", key: "q", result: "GRACEFUL_QUIT", confirmation: "Stop this process gracefully?"),
                 PromptAction(title: "C. Copy Prompt", key: "c", result: "COPY", confirmation: nil),
                 PromptAction(title: "I. Investigate", key: "i", result: "INVESTIGATE", confirmation: nil),
                 PromptAction(title: "L. Leave \(dayDuration(keepDays))", key: "l", result: "KEEP", confirmation: nil),
@@ -510,9 +510,9 @@ final class MaintenanceApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             alert.messageText = confirmation
             alert.informativeText = action.result == "DELETE"
                 ? "The application will be queued, revalidated, moved to Trash, and recorded in the deletion ledger."
-                : "The process identity will be revalidated before a graceful quit signal is sent."
+                : "The process identity will be revalidated before a graceful stop signal (SIGTERM) is sent."
             alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: action.result == "DELETE" ? "Move to Trash" : "Quit App")
+            alert.addButton(withTitle: action.result == "DELETE" ? "Move to Trash" : "Stop Process")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         finish(action.result)

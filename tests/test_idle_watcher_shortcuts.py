@@ -134,6 +134,83 @@ class IdleWatcherShortcutTests(unittest.TestCase):
         self.assertTrue(result["fallback"])
         self.assertEqual(events[-1][0], ["open", "taskforge://upcoming"])
 
+    def test_trigger_skips_followup_windows_after_apple_shortcut_review(self):
+        import json
+
+        events = []
+
+        def command_runner(command, **kwargs):
+            events.append((command, kwargs))
+            result_file = (kwargs.get("env") or {}).get(idle_watcher.RESULT_FILE_ENV)
+            if result_file:
+                with open(result_file, "w", encoding="utf-8") as handle:
+                    json.dump(
+                        {
+                            "shortcut_review_provider": "apple",
+                            "shortcut_review_completed": True,
+                            "suppress_return_windows": True,
+                        },
+                        handle,
+                    )
+            return subprocess.CompletedProcess(command, 0)
+
+        config = {
+            "return_focus_command": ["open", "hammerspoon://resumerouter"],
+            "return_obsidian_command": ["open", "-a", "Obsidian"],
+            "return_obsidian_srs_command": [
+                "open",
+                "obsidian://adv-uri?vault=wiki&commandid=obsidian-spaced-repetition%3Asrs-review-flashcards-in-note",
+            ],
+            "return_obsidian_srs_delay_seconds": 0,
+        }
+        with patch.object(idle_watcher, "load_config", return_value=config):
+            result = idle_watcher.trigger_maintenance(command_runner=command_runner)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["skipped_followup"])
+        self.assertEqual(result["reason"], "apple-shortcut-review-completed")
+        self.assertFalse(result["fallback"])
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0][0][-1].endswith("maintenance_interactive.py"))
+
+    def test_trigger_keeps_followup_windows_after_keyboard_shortcut_review(self):
+        import json
+
+        events = []
+
+        def command_runner(command, **kwargs):
+            events.append((command, kwargs))
+            result_file = (kwargs.get("env") or {}).get(idle_watcher.RESULT_FILE_ENV)
+            if result_file and command[-1].endswith("maintenance_interactive.py"):
+                with open(result_file, "w", encoding="utf-8") as handle:
+                    json.dump(
+                        {
+                            "shortcut_review_provider": "keyboard",
+                            "shortcut_review_completed": True,
+                            "suppress_return_windows": False,
+                        },
+                        handle,
+                    )
+            return subprocess.CompletedProcess(command, 0)
+
+        config = {
+            "return_focus_command": ["open", "hammerspoon://resumerouter"],
+            "return_obsidian_command": ["open", "-a", "Obsidian"],
+            "return_obsidian_srs_command": [
+                "open",
+                "obsidian://adv-uri?vault=wiki&commandid=obsidian-spaced-repetition%3Asrs-review-flashcards-in-note",
+            ],
+            "return_obsidian_srs_delay_seconds": 0,
+        }
+        with patch.object(idle_watcher, "load_config", return_value=config):
+            result = idle_watcher.trigger_maintenance(command_runner=command_runner)
+
+        self.assertTrue(result["ok"])
+        self.assertFalse(result.get("skipped_followup", False))
+        self.assertEqual(len(events), 4)
+        self.assertEqual(events[1][0], ["open", "hammerspoon://resumerouter"])
+        self.assertEqual(events[2][0], ["open", "-a", "Obsidian"])
+
 
 if __name__ == "__main__":
     unittest.main()

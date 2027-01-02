@@ -391,20 +391,57 @@ def should_suppress_process_alert(proc: dict[str, Any], config: dict[str, Any] |
     return triage_process(proc, known_process_guidance(proc), config)["decision"] == "suppress"
 
 
+def process_is_running(
+    proc: dict[str, Any],
+    identity_provider: Callable[[int], dict[str, Any] | None] = identity.read,
+) -> bool:
+    """Return True only when the exact sampled process instance is still running."""
+    pid = proc.get("pid")
+    if pid is None:
+        return False
+    try:
+        current = identity_provider(int(pid))
+    except (TypeError, ValueError):
+        return False
+    if current is None:
+        return False
+    if proc.get("uid") is not None and proc.get("fingerprint"):
+        return identity.same(proc, current)
+    return True
+
+
 def process_action_policy(proc: dict[str, Any]) -> str:
     """Return protected, graceful-quit, or review-only for a process instance."""
     name = _base_name(proc)
     guidance = known_process_guidance(proc)
-    if guidance and guidance.get("action_policy") == "graceful-quit":
+    if guidance and guidance.get("action_policy") in {"graceful-quit", "observe-first"}:
         return "graceful-quit"
-    if guidance or name in PROTECTED_APPLE_DAEMONS or name.startswith(PROTECTED_PREFIXES):
+    if (
+        (guidance and guidance.get("action_policy", "protected") == "protected")
+        or name in PROTECTED_APPLE_DAEMONS
+        or name.startswith(PROTECTED_PREFIXES)
+    ):
         return "protected"
     command = str(proc.get("command") or "")
     if name == "mail" and ".app/Contents/MacOS/Mail" in command:
         return "graceful-quit"
     if name == "shortcuts" and ".app/Contents/MacOS/Shortcuts" in command:
         return "graceful-quit"
-    return "review-only"
+    if system_component_context(proc) is not None:
+        return "review-only"
+    return "graceful-quit"
+
+
+def effective_process_action_policy(
+    proc: dict[str, Any],
+    identity_provider: Callable[[int], dict[str, Any] | None] = identity.read,
+) -> tuple[str, bool]:
+    """Return (effective_policy, still_running) for interactive review prompts."""
+    policy = process_action_policy(proc)
+    still_running = process_is_running(proc, identity_provider=identity_provider)
+    if policy == "graceful-quit" and not still_running:
+        return "review-only", False
+    return policy, still_running
 
 
 def process_family_name(proc: dict[str, Any]) -> str:
@@ -504,7 +541,9 @@ def prompt_process(core: Any, proc: dict[str, Any], snooze_hours: float = 24, ke
     resource_triage = proc.get("resource_triage")
     if isinstance(resource_triage, dict):
         detail += f"\nTriage: {resource_triage.get('decision', 'review')} — {resource_triage.get('reason', '')}"
-    policy = process_action_policy(proc)
+    policy, still_running = effective_process_action_policy(proc)
+    if not still_running:
+        detail += "\nStatus: Process is no longer running (Stop unavailable)."
     payload = {
         "name": _display(proc),
         "path": proc.get("command") or proc.get("comm", ""),
@@ -637,13 +676,13 @@ def terminate(
     """Identity-revalidate and send SIGTERM only; never escalate automatically."""
     current = identity_provider(proc["pid"])
     if current is None:
-        return "terminated"
+        return "already_exited"
     if not identity.same(proc, current):
         return "stale"
     try:
         signal_fn(proc["pid"], signal.SIGTERM)
     except ProcessLookupError:
-        return "terminated"
+        return "already_exited"
     except OSError:
         return "failed"
     deadline = monotonic() + max(0.0, float(config.get("process_terminate_grace_seconds", 5)))
@@ -670,7 +709,15 @@ def handle_process_action(core: Any, proc: dict[str, Any], action: str, config: 
             return "disallowed"
         outcome = terminate(proc, config)
         if outcome == "terminated":
-            core.notify_user("Idle Maintenance", f"Gracefully quit {_base_name(proc)} (PID {proc['pid']}).")
+            core.notify_user("Idle Maintenance", f"Stopped {_base_name(proc)} (PID {proc['pid']}).")
+        elif outcome == "already_exited":
+            core.notify_user("Idle Maintenance", f"{_base_name(proc)} (PID {proc['pid']}) had already exited.")
+        elif outcome == "stale":
+            core.notify_user("Idle Maintenance", f"Did not stop PID {proc['pid']}; process identity changed.")
+        elif outcome == "still_running":
+            core.notify_user("Idle Maintenance", f"Sent SIGTERM to {_base_name(proc)} (PID {proc['pid']}), but it is still running.")
+        elif outcome == "failed":
+            core.notify_user("Idle Maintenance", f"Could not stop {_base_name(proc)} (PID {proc['pid']}).")
         return outcome
     if action == "INVESTIGATE":
         opened, terminal_app, prompt_copied = core.open_codex_in_terminal(
@@ -806,6 +853,8 @@ def install(core: Any) -> None:
     core.get_process_snapshot = lambda config: identity.snapshot(config)
     core.get_candidate_processes = get_candidate_processes
     core.process_action_policy = process_action_policy
+    core.process_is_running = process_is_running
+    core.effective_process_action_policy = effective_process_action_policy
     core.known_process_guidance = known_process_guidance
     core.should_suppress_process_alert = should_suppress_process_alert
     core.triage_process = lambda proc, config=None, **kwargs: triage_process(

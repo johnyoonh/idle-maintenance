@@ -9,7 +9,15 @@ from unittest.mock import Mock, patch
 
 import maintenance_status
 import process_identity as identity
-from process_review import ATTRIBUTION_NOTE, investigation_prompt, process_action_policy, terminate
+from process_review import (
+    ATTRIBUTION_NOTE,
+    effective_process_action_policy,
+    handle_process_action,
+    investigation_prompt,
+    process_action_policy,
+    process_is_running,
+    terminate,
+)
 from resource_monitor import (
     MIB,
     ResourceMonitor,
@@ -451,6 +459,78 @@ class ProcessPolicyTests(unittest.TestCase):
         self.assertEqual(process_action_policy(mail), "graceful-quit")
         self.assertEqual(process_action_policy(shortcuts), "graceful-quit")
         self.assertEqual(process_action_policy(helper), "review-only")
+
+    def test_non_protected_user_and_browser_helper_processes_allow_graceful_stop(self):
+        third_party = proc(
+            comm="/Applications/ExampleApp.app/Contents/MacOS/ExampleApp",
+            command="/Applications/ExampleApp.app/Contents/MacOS/ExampleApp --work",
+        )
+        script = proc(comm="/usr/bin/python3", command="/usr/bin/python3 worker.py")
+        edge_helper = proc(
+            comm="/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Helpers/Microsoft Edge Helper.app/Contents/MacOS/Microsoft Edge Helper",
+            command="/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Helpers/Microsoft Edge Helper.app/Contents/MacOS/Microsoft Edge Helper --type=renderer",
+        )
+        safari_content = proc(
+            comm="/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+            command="/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+        )
+        self.assertEqual(process_action_policy(third_party), "graceful-quit")
+        self.assertEqual(process_action_policy(script), "graceful-quit")
+        self.assertEqual(process_action_policy(edge_helper), "graceful-quit")
+        self.assertEqual(process_action_policy(safari_content), "graceful-quit")
+
+    def test_effective_policy_only_exposes_stop_while_same_process_is_running(self):
+        target = proc(pid=42, comm="/usr/bin/python3", command="/usr/bin/python3 worker.py", start=100)
+        reused = proc(pid=42, comm="/usr/bin/python3", command="/usr/bin/python3 other.py", start=200)
+
+        self.assertTrue(process_is_running(target, identity_provider=lambda _pid: target))
+        self.assertEqual(
+            effective_process_action_policy(target, identity_provider=lambda _pid: target),
+            ("graceful-quit", True),
+        )
+        self.assertEqual(
+            effective_process_action_policy(target, identity_provider=lambda _pid: None),
+            ("review-only", False),
+        )
+        self.assertEqual(
+            effective_process_action_policy(target, identity_provider=lambda _pid: reused),
+            ("review-only", False),
+        )
+
+    def test_terminate_reports_already_exited_without_signaling(self):
+        expected = proc()
+        signaler = Mock()
+        result = terminate(
+            expected,
+            {"process_terminate_grace_seconds": 1, "process_terminate_poll_seconds": 0.1},
+            identity_provider=lambda _pid: None,
+            signal_fn=signaler,
+        )
+        self.assertEqual(result, "already_exited")
+        signaler.assert_not_called()
+
+    def test_handle_process_action_stops_non_protected_and_blocks_protected(self):
+        notifications = []
+        core = Mock()
+        core.notify_user.side_effect = lambda title, message: notifications.append((title, message))
+
+        user_proc = proc(pid=42, comm="/usr/bin/python3", command="/usr/bin/python3 worker.py")
+        with patch("process_review.terminate", return_value="terminated") as term:
+            outcome = handle_process_action(core, user_proc, "GRACEFUL_QUIT", {})
+        self.assertEqual(outcome, "terminated")
+        term.assert_called_once()
+        self.assertIn("Stopped python3 (PID 42)", notifications[-1][1])
+
+        with patch("process_review.terminate", return_value="already_exited"):
+            outcome = handle_process_action(core, user_proc, "GRACEFUL_QUIT", {})
+        self.assertEqual(outcome, "already_exited")
+        self.assertIn("already exited", notifications[-1][1])
+
+        protected_proc = proc(pid=99, comm="/System/Library/mds", command="mds")
+        with patch("process_review.terminate") as term:
+            outcome = handle_process_action(core, protected_proc, "GRACEFUL_QUIT", {})
+        self.assertEqual(outcome, "disallowed")
+        term.assert_not_called()
 
     def test_graceful_quit_revalidates_and_uses_sigterm_only(self):
         expected = proc()

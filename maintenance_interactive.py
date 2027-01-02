@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -486,19 +487,48 @@ def _run_app_review(
     return True
 
 
-def _finish_shortcut_review() -> None:
+RESULT_FILE_ENV = "IDLE_MAINTENANCE_RESULT_FILE"
+
+
+def _write_result_file(result: dict[str, Any]) -> None:
+    """Persist structured maintenance summary for the calling return watcher."""
+    path = os.environ.get(RESULT_FILE_ENV, "").strip()
+    if not path:
+        return
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(result, handle, sort_keys=True)
+                handle.write("\n")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def _finish_shortcut_review() -> dict[str, Any] | None:
     if len(sys.argv) > 1 and sys.argv[1] == "--process-audit":
-        return
+        return None
     if os.environ.get("IDLE_MAINTENANCE_SKIP_SHORTCUT_REVIEW") == "1":
-        return
+        return None
     config = dict(load_config(_core.BASE_DIR))
     if not config.get("show_shortcuts_on_finish", True):
-        return
+        return None
     config.setdefault("shortcut_skip_idle_wait", True)
     with _core.track_slowdown("maintenance_interactive", "shortcut_review", threshold=5.0):
         result = run_shortcut_review(config, automatic=True)
     if not result.get("ok") or result.get("skipped"):
         print(render_result(result), file=sys.stderr)
+    return result
 
 
 def _start_activity_intelligence() -> None:
@@ -531,8 +561,26 @@ def main(argv: list[str] | None = None) -> Any:
         close_review_session(_core.BASE_DIR)
     if deferred_reasons:
         return EXIT_DEFERRED_NOT_IDLE
+    shortcut_result: dict[str, Any] | None = None
     if _should_review_shortcuts:
-        _finish_shortcut_review()
+        shortcut_result = _finish_shortcut_review()
+    shortcut_completed = bool(
+        isinstance(shortcut_result, dict)
+        and shortcut_result.get("ok")
+        and not shortcut_result.get("skipped")
+    )
+    shortcut_provider = (
+        shortcut_result.get("provider")
+        if isinstance(shortcut_result, dict)
+        else None
+    )
+    _write_result_file(
+        {
+            "shortcut_review_provider": shortcut_provider,
+            "shortcut_review_completed": shortcut_completed,
+            "suppress_return_windows": bool(shortcut_completed and shortcut_provider == "apple"),
+        }
+    )
     try:
         recommendations.sync_recommendations()
     except Exception:

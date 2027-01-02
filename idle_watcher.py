@@ -1,8 +1,10 @@
 #!/usr/bin/python3
+import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 from idle_config import APP_SUPPORT_DIR, get_handoff_app, get_handoff_url, load_config
@@ -115,6 +117,18 @@ def open_return_page_review(
     }
 
 
+RESULT_FILE_ENV = "IDLE_MAINTENANCE_RESULT_FILE"
+
+
+def _read_interactive_result(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
 def trigger_maintenance(
     *,
     command_runner=subprocess.run,
@@ -129,12 +143,16 @@ def trigger_maintenance(
         child_env["IDLE_MAINTENANCE_AUTOMATIC"] = "1"
     else:
         child_env.pop("IDLE_MAINTENANCE_AUTOMATIC", None)
-    with track_slowdown("idle_watcher", "maintenance_interactive.py", threshold=5.0):
-        interactive_result = command_runner(
-            ["/usr/bin/python3", interactive_script],
-            check=False,
-            env=child_env,
-        )
+    with tempfile.TemporaryDirectory(prefix="idle-maint-result-") as tmpdir:
+        result_file = os.path.join(tmpdir, "result.json")
+        child_env[RESULT_FILE_ENV] = result_file
+        with track_slowdown("idle_watcher", "maintenance_interactive.py", threshold=5.0):
+            interactive_result = command_runner(
+                ["/usr/bin/python3", interactive_script],
+                check=False,
+                env=child_env,
+            )
+        interactive_metadata = _read_interactive_result(result_file)
     if int(getattr(interactive_result, "returncode", 0) or 0) == DEFERRED_EXIT_CODE:
         return {
             "ok": True,
@@ -142,6 +160,17 @@ def trigger_maintenance(
             "reason": "not-idle",
             "command": [],
             "returncode": DEFERRED_EXIT_CODE,
+            "fallback": False,
+            "error": "",
+            "page_review": {"configured": False, "ok": True, "steps": []},
+        }
+    if interactive_metadata.get("suppress_return_windows"):
+        return {
+            "ok": True,
+            "skipped_followup": True,
+            "reason": "apple-shortcut-review-completed",
+            "command": [],
+            "returncode": 0,
             "fallback": False,
             "error": "",
             "page_review": {"configured": False, "ok": True, "steps": []},
